@@ -13,16 +13,13 @@ const config = {
   AUTH_DIR: process.env.AUTH_DIR || './auth_info_baileys',
   DATA_DIR: process.env.DATA_DIR || './data',
 
-  // Anti-nuke (remoções em massa)
   ANTI_NUKE_THRESHOLD: 3,
   ANTI_NUKE_WINDOW_MS: 60_000,
 
-  // Anti-abuso administrativo (rebaixamentos em massa por não-dono)
   ADMIN_ABUSE_THRESHOLD: 3,
   ADMIN_ABUSE_WINDOW_MS: 60_000,
   OWNER_PROTECTION: true,
 
-  // Anti-spam
   SPAM_WINDOW_MS: 10_000,
   SPAM_MAX_MESSAGES: 5,
   SPAM_REPEAT_LIMIT: 3,
@@ -42,8 +39,6 @@ const config = {
   ],
 };
 
-if (!config.PAIRING_NUMBER || !config.OWNER_NUMBER) {
-  throw new Error('PAIRING_NUMBER e OWNER_NUMBER são obrigatórios.');
-}
-
+// PAIRING_NUMBER agora é opcional.
+// OWNER_NUMBER também não bloqueia se estiver vazio (o próprio número pareado é reconhecido via sock.user).
 module.exports = config;
