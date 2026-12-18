@@ -15,12 +15,11 @@ const DB_FILE = path.join(DATA_DIR, 'state.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const OWNER_NUMBER = String(
-  process.env.OWNER_NUMBER || ''
-).replace(/\D/g, '');
+const OWNER_NUMBER = String(process.env.OWNER_NUMBER || '').replace(/\D/g, '');
+const PAIRING_NUMBER = String(process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 
-if (!OWNER_NUMBER) {
-  console.error('Configure OWNER_NUMBER nas variáveis de ambiente.');
+if (!OWNER_NUMBER || !PAIRING_NUMBER) {
+  console.error('Configure OWNER_NUMBER e PAIRING_NUMBER no Render.');
   process.exit(1);
 }
 
@@ -32,10 +31,7 @@ const defaults = {
   blockedLinks: [],
   nukeLimit: Math.max(2, Number(process.env.NUKE_LIMIT || 5)),
   nukeWindowSeconds: Math.max(3, Number(process.env.NUKE_WINDOW_SECONDS || 10)),
-  autoDemoteOnConfirmedNuke:
-    String(process.env.AUTO_DEMOTE_ON_CONFIRMED_NUKE || 'false') === 'true',
-  deleteSuspiciousLinks:
-    String(process.env.DELETE_SUSPICIOUS_LINKS || 'true') !== 'false',
+  deleteSuspiciousLinks: process.env.DELETE_SUSPICIOUS_LINKS !== 'false',
   emergencyMode: false,
   incidents: [],
   removedSnapshot: []
@@ -43,10 +39,8 @@ const defaults = {
 
 function loadState() {
   try {
-    return {
-      ...defaults,
-      ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))
-    };
+    const saved = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    return { ...defaults, ...saved };
   } catch {
     return { ...defaults };
   }
@@ -55,10 +49,16 @@ function loadState() {
 let state = loadState();
 const removalEvents = new Map();
 const messageFlood = new Map();
+
 let sock;
+let starting = false;
+let reconnecting = false;
+let pairingRequested = false;
 
 function saveState() {
-  fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2));
+  const temp = DB_FILE + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2));
+  fs.renameSync(temp, DB_FILE);
 }
 
 function logIncident(type, details = {}) {
@@ -89,6 +89,11 @@ function isGroup(jid) {
   return typeof jid === 'string' && jid.endsWith('@g.us');
 }
 
+function getParticipantId(participant) {
+  if (typeof participant === 'string') return participant;
+  return participant?.id || participant?.jid || '';
+}
+
 function unwrapMessage(message) {
   let current = message;
 
@@ -116,7 +121,6 @@ function getMessageText(message) {
     m.imageMessage?.caption ||
     m.videoMessage?.caption ||
     m.documentMessage?.caption ||
-    m.documentWithCaptionMessage?.message?.documentMessage?.caption ||
     m.buttonsResponseMessage?.selectedDisplayText ||
     m.listResponseMessage?.title ||
     m.templateButtonReplyMessage?.selectedDisplayText ||
@@ -124,7 +128,7 @@ function getMessageText(message) {
   );
 }
 
-function normalizeForLinkScan(input) {
+function normalizeText(input) {
   return String(input || '')
     .normalize('NFKC')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFE00-\uFE0F]/g, '')
@@ -136,37 +140,52 @@ function normalizeForLinkScan(input) {
 }
 
 function extractLinks(text) {
-  const normalized = normalizeForLinkScan(text);
-
-  return normalized.match(
+  return normalizeText(text).match(
     /(?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z0-9-]+\.)+(?:com|net|org|io|gg|me|app|site|online|xyz|info|br|co|ly|to)(?:\/[^\s<>"']*)?/gi
   ) || [];
 }
 
-function isSuspiciousLink(text, allowlist = []) {
+function cleanHost(link) {
+  return String(link)
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split(/[/?#]/)[0]
+    .replace(/:\d+$/, '')
+    .replace(/\.$/, '');
+}
+
+function domainMatches(host, domain) {
+  const clean = cleanHost(domain);
+  return Boolean(clean) && (host === clean || host.endsWith('.' + clean));
+}
+
+function inspectLinks(text) {
   const links = extractLinks(text);
+  const allowed = state.allowedLinks || [];
+  const blocked = state.blockedLinks || [];
 
-  const allowed = allowlist.map(x =>
-    normalizeForLinkScan(x)
-      .replace(/^https?:\/\//, '')
-      .replace(/^www\./, '')
-      .replace(/\/$/, '')
-  );
+  const suspicious = [];
+  const explicitlyBlocked = [];
 
-  const blocked = links.filter(link => {
-    const host = link
-      .replace(/^https?:\/\//, '')
-      .replace(/^www\./, '')
-      .split(/[/?#]/)[0];
+  for (const link of links) {
+    const host = cleanHost(link);
 
-    return !allowed.some(domain =>
-      host === domain || host.endsWith(`.${domain}`)
-    );
-  });
+    if (blocked.some(domain => domainMatches(host, domain))) {
+      explicitlyBlocked.push(link);
+      continue;
+    }
+
+    if (!allowed.some(domain => domainMatches(host, domain))) {
+      suspicious.push(link);
+    }
+  }
 
   return {
-    suspicious: blocked.length > 0,
-    links: blocked
+    links,
+    suspicious,
+    explicitlyBlocked,
+    blocked: [...new Set([...suspicious, ...explicitlyBlocked])]
   };
 }
 
@@ -217,19 +236,13 @@ async function handleCommand(groupId, sender, text) {
   }
 
   if (!isOwner(sender)) {
-    await sendText(
-      groupId,
-      '⛔ Somente o proprietário configurado pode usar os comandos.'
-    );
+    await sendText(groupId, '⛔ Você não tem autorização para executar comandos.');
     return true;
   }
 
   if (command === '/guard') {
     if (state.groupId && state.groupId !== groupId) {
-      await sendText(
-        groupId,
-        'Este bot está vinculado a outro grupo. Ajuste GROUP_ID para trocar.'
-      );
+      await sendText(groupId, 'Este bot já está vinculado a outro grupo.');
       return true;
     }
 
@@ -248,7 +261,7 @@ async function handleCommand(groupId, sender, text) {
     await sendText(
       groupId,
       state.enabled
-        ? '🟢 Proteção ativada: monitoramento de remoções, cargos, links e spam.'
+        ? '🟢 ANTI-ROUBO ativado. Monitoramento iniciado.'
         : '🟡 Proteção pausada.'
     );
 
@@ -256,8 +269,7 @@ async function handleCommand(groupId, sender, text) {
   }
 
   if (command === '/status') {
-    const recent = state.incidents
-      .slice(0, 5)
+    const recent = state.incidents.slice(0, 5)
       .map(i => `• ${i.type} — ${i.at}`)
       .join('\n') || 'Nenhum incidente registrado.';
 
@@ -267,7 +279,6 @@ async function handleCommand(groupId, sender, text) {
       `Proteção: ${state.enabled ? 'ATIVA' : 'PAUSADA'}\n` +
       `Emergência: ${state.emergencyMode ? 'ATIVA' : 'inativa'}\n` +
       `Grupo: ${state.groupId || 'não vinculado'}\n` +
-      `Administradores extras confiáveis: ${state.trustedAdmins.length}\n` +
       `Links permitidos: ${state.allowedLinks.length}\n\n` +
       `Últimos incidentes:\n${recent}`
     );
@@ -278,23 +289,19 @@ async function handleCommand(groupId, sender, text) {
   await sendText(
     groupId,
     `⚙️ CONFIGURAÇÃO\n` +
-    `Limite de alerta: ${state.nukeLimit} remoções em ${state.nukeWindowSeconds}s\n` +
-    `Rebaixamento automático: ${state.autoDemoteOnConfirmedNuke ? 'ativado' : 'desativado'}\n` +
-    `Remoção de links suspeitos: ${state.deleteSuspiciousLinks ? 'ativada' : 'desativada'}\n\n` +
-    `Edite data/state.json para configurar trustedAdmins, allowedLinks e blockedLinks.\n` +
-    `Atenção: eventos chegam após a ação e a contenção não é garantida.`
+    `Alerta: ${state.nukeLimit} remoções em ${state.nukeWindowSeconds}s\n` +
+    `Exclusão de links: ${state.deleteSuspiciousLinks ? 'ativada' : 'desativada'}\n` +
+    `Links permitidos: ${state.allowedLinks.length}\n` +
+    `Links bloqueados: ${state.blockedLinks.length}\n` +
+    `Administradores confiáveis extras: ${state.trustedAdmins.length}\n\n` +
+    `As listas podem ser editadas em data/state.json.`
   );
 
   return true;
 }
 
 async function handleParticipantUpdate(update) {
-  const {
-    id: groupId,
-    author,
-    participants = [],
-    action
-  } = update;
+  const { id: groupId, author, participants = [], action } = update;
 
   if (!state.enabled || groupId !== state.groupId) return;
 
@@ -303,16 +310,15 @@ async function handleParticipantUpdate(update) {
 
   if (action === 'remove') {
     const now = Date.now();
-
     const history = (removalEvents.get(actor) || [])
       .filter(t => now - t < state.nukeWindowSeconds * 1000);
 
     history.push(now);
     removalEvents.set(actor, history);
 
-    for (const participant of participants) {
-      state.removedSnapshot =
-        state.removedSnapshot.filter(x => x !== participant);
+    for (const item of participants) {
+      const id = getParticipantId(item);
+      state.removedSnapshot = state.removedSnapshot.filter(x => x !== id);
     }
 
     saveState();
@@ -320,95 +326,64 @@ async function handleParticipantUpdate(update) {
     if (history.length >= state.nukeLimit) {
       state.emergencyMode = true;
 
-      logIncident(
-        'POSSÍVEL NUKAR / REMOÇÕES EM SEQUÊNCIA',
-        {
-          actor: actorNumber || 'não identificado',
-          removalsInWindow: history.length,
-          removed: participants.map(jidToNumber)
-        }
-      );
+      logIncident('POSSÍVEL NUKAR / REMOÇÕES EM SEQUÊNCIA', {
+        actor: actorNumber || 'não identificado',
+        removalsInWindow: history.length,
+        removed: participants.map(p => jidToNumber(getParticipantId(p)))
+      });
 
       await ownerAlert(
         `🚨 POSSÍVEL NUKAR\n` +
-        `Responsável informado pelo evento: ${actorNumber || 'não identificado'}\n` +
+        `Responsável informado: ${actorNumber || 'não identificado'}\n` +
         `Remoções observadas em ${state.nukeWindowSeconds}s: ${history.length}.\n` +
-        `O bot entrou em modo de emergência. Verifique o grupo.`
+        `Modo de emergência ativado.`
       );
-
-      // Não rebaixa automaticamente com base apenas na quantidade:
-      // o evento pode chegar atrasado ou identificar incorretamente o autor.
-      if (
-        state.autoDemoteOnConfirmedNuke &&
-        actor &&
-        !isOwner(actor) &&
-        !isTrusted(actor) &&
-        await botIsAdmin(groupId)
-      ) {
-        try {
-          await sock.groupParticipantsUpdate(
-            groupId,
-            [actor],
-            'demote'
-          );
-
-          logIncident(
-            'TENTATIVA DE REBAIXAMENTO DO RESPONSÁVEL',
-            { actor: actorNumber }
-          );
-
-          await ownerAlert(
-            `O bot enviou uma solicitação para rebaixar ${actorNumber}. Confirme o resultado no grupo.`
-          );
-        } catch (error) {
-          await ownerAlert(
-            `Não foi possível solicitar o rebaixamento: ${error.message}`
-          );
-        }
-      }
     }
   }
 
   if (action === 'promote') {
-    for (const participant of participants) {
-      const promoted = participant?.id || participant;
+    for (const item of participants) {
+      const promoted = getParticipantId(item);
 
       if (!isOwner(actor)) {
-        logIncident(
-          'PROMOÇÃO DE ADMINISTRADOR POR OUTRA PESSOA',
-          {
-            actor: actorNumber || 'não identificado',
-            promoted: jidToNumber(promoted)
-          }
-        );
+        logIncident('PROMOÇÃO DE ADMINISTRADOR POR OUTRA PESSOA', {
+          actor: actorNumber || 'não identificado',
+          promoted: jidToNumber(promoted)
+        });
 
         await ownerAlert(
           `⚠️ Promoção detectada.\n` +
           `Quem promoveu: ${actorNumber || 'não identificado'}.\n` +
-          `Novo ADM: ${jidToNumber(promoted)}.\n` +
-          `Ação registrada; nenhuma punição automática foi aplicada.`
+          `Novo administrador: ${jidToNumber(promoted)}.\n` +
+          `Ação registrada para análise.`
         );
       }
     }
   }
 
   if (action === 'demote') {
-    for (const participant of participants) {
-      const target = participant?.id || participant;
+    for (const item of participants) {
+      const target = getParticipantId(item);
 
       if (isOwner(target)) {
-        logIncident(
-          'REBAIXAMENTO DO PROPRIETÁRIO DETECTADO',
-          { actor: actorNumber || 'não identificado' }
-        );
+        logIncident('REBAIXAMENTO DO PROPRIETÁRIO DETECTADO', {
+          actor: actorNumber || 'não identificado'
+        });
 
         await ownerAlert(
-          `🚨 O WhatsApp informou alteração de cargo do proprietário.\n` +
-          `Autor: ${actorNumber || 'não identificado'}.\n` +
-          `O bot não pode garantir que consiga reverter.`
+          `🚨 Alteração de cargo do proprietário detectada.\n` +
+          `Autor informado: ${actorNumber || 'não identificado'}.\n` +
+          `O bot não pode garantir a reversão.`
         );
       }
     }
+  }
+
+  if (action === 'add') {
+    const metadata = await getGroupMetadata(groupId);
+    const current = (metadata?.participants || []).map(p => p.id);
+    state.removedSnapshot = [...new Set([...state.removedSnapshot, ...current])];
+    saveState();
   }
 }
 
@@ -419,21 +394,14 @@ async function handleIncomingMessage(message) {
     !isGroup(groupId) ||
     groupId !== state.groupId ||
     message.key?.fromMe
-  ) {
-    return;
-  }
+  ) return;
 
-  const sender =
-    message.key?.participant ||
-    message.participant ||
-    '';
-
+  const sender = message.key?.participant || message.participant || '';
   const text = getMessageText(message.message);
 
   if (!text) return;
 
   if (await handleCommand(groupId, sender, text)) return;
-
   if (!state.enabled || isTrusted(sender)) return;
 
   const now = Date.now();
@@ -447,121 +415,153 @@ async function handleIncomingMessage(message) {
 
   if (recent.length >= 4) {
     try {
-      await sock.sendMessage(groupId, {
-        delete: message.key
-      });
+      await sock.sendMessage(groupId, { delete: message.key });
     } catch {}
 
-    logIncident(
-      'SPAM / REPETIÇÃO',
-      { sender: jidToNumber(sender) }
-    );
+    logIncident('SPAM / REPETIÇÃO', {
+      sender: jidToNumber(sender)
+    });
 
     await sendText(
       groupId,
-      `⚠️ Mensagens repetidas detectadas de ${jidToNumber(sender)}.`
+      `⚠️ Repetição de mensagens detectada de ${jidToNumber(sender)}.`
     );
 
     return;
   }
 
-  const result = isSuspiciousLink(
-    text,
-    state.allowedLinks
-  );
+  const linkResult = inspectLinks(text);
 
-  const explicitlyBlocked = result.links.some(link =>
-    state.blockedLinks.some(domain =>
-      link.toLowerCase().includes(domain.toLowerCase())
-    )
-  );
-
-  if (
-    (result.suspicious || explicitlyBlocked) &&
-    state.deleteSuspiciousLinks
-  ) {
+  if (linkResult.blocked.length && state.deleteSuspiciousLinks) {
     try {
-      await sock.sendMessage(groupId, {
-        delete: message.key
-      });
+      await sock.sendMessage(groupId, { delete: message.key });
     } catch (error) {
-      console.error(
-        'Não foi possível apagar link:',
-        error.message
-      );
+      console.error('Falha ao tentar apagar link:', error.message);
     }
 
-    logIncident(
-      'LINK NÃO AUTORIZADO OU SUSPEITO',
-      {
-        sender: jidToNumber(sender),
-        links: result.links
-      }
-    );
+    logIncident('LINK NÃO AUTORIZADO OU BLOQUEADO', {
+      sender: jidToNumber(sender),
+      links: linkResult.blocked
+    });
 
     await ownerAlert(
-      `🔗 Link suspeito detectado de ${jidToNumber(sender)}. O bot tentou apagar a mensagem.`
+      `🔗 Link suspeito detectado de ${jidToNumber(sender)}.\n` +
+      `O bot tentou apagar a mensagem.`
     );
   }
 }
 
 async function start() {
-  const {
-    state: authState,
-    saveCreds
-  } = await useMultiFileAuthState(AUTH_DIR);
+  if (starting) return;
+  starting = true;
 
-  sock = makeWASocket({
-    auth: authState,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: true,
-    markOnlineOnConnect: false
-  });
+  try {
+    const { state: authState, saveCreds } =
+      await useMultiFileAuthState(AUTH_DIR);
 
-  sock.ev.on('creds.update', saveCreds);
+    sock = makeWASocket({
+      auth: authState,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false
+    });
 
-  sock.ev.on(
-    'connection.update',
-    ({ connection, lastDisconnect }) => {
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async update => {
+      const { connection, lastDisconnect, qr } = update;
+
+      // O QR é usado somente como sinal para solicitar o código.
+      // O QR não é exibido.
+      if (qr && !authState.creds.registered && !pairingRequested) {
+        pairingRequested = true;
+
+        try {
+          const code = await sock.requestPairingCode(PAIRING_NUMBER);
+
+          console.log('');
+          console.log('====================================');
+          console.log('🔐 CÓDIGO DE PAREAMENTO DO WHATSAPP');
+          console.log(code);
+          console.log('====================================');
+          console.log('Digite esse código no WhatsApp da conta colombiana.');
+          console.log('');
+
+        } catch (error) {
+          pairingRequested = false;
+          console.error('Erro ao gerar código de pareamento:', error.message);
+        }
+      }
+
       if (connection === 'open') {
-        console.log(
-          'WhatsApp conectado. Adicione o bot ao grupo e conceda administração.'
-        );
+        console.log('✅ WhatsApp conectado com sucesso.');
+        console.log('🛡️ ANTI-ROUBO iniciado.');
+        pairingRequested = false;
       }
 
       if (connection === 'close') {
-        const code =
-          lastDisconnect?.error?.output?.statusCode;
+        const code = lastDisconnect?.error?.output?.statusCode;
 
-        if (code !== DisconnectReason.loggedOut) {
-          start().catch(console.error);
-        } else {
-          console.error(
-            'Sessão encerrada. Remova auth_info somente se quiser parear novamente.'
-          );
+        console.log('Conexão encerrada. Código:', code);
+
+        starting = false;
+
+        if (code === DisconnectReason.loggedOut) {
+          console.error('Sessão encerrada pelo WhatsApp. Será necessário parear novamente.');
+          return;
+        }
+
+        // 515 é um reinício solicitado pelo fluxo de pareamento.
+        if (!reconnecting) {
+          reconnecting = true;
+
+          setTimeout(() => {
+            reconnecting = false;
+            start().catch(console.error);
+          }, 3000);
         }
       }
-    }
-  );
+    });
 
-  sock.ev.on(
-    'group-participants.update',
-    update => handleParticipantUpdate(update).catch(console.error)
-  );
+    sock.ev.on('group-participants.update', update => {
+      handleParticipantUpdate(update).catch(console.error);
+    });
 
-  sock.ev.on(
-    'messages.upsert',
-    async ({ messages, type }) => {
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
 
       for (const message of messages) {
-        await handleIncomingMessage(message).catch(console.error);
+        try {
+          await handleIncomingMessage(message);
+        } catch (error) {
+          console.error('Erro ao processar mensagem:', error.message);
+        }
       }
+    });
+
+    starting = false;
+
+  } catch (error) {
+    starting = false;
+    console.error('Erro ao iniciar o bot:', error);
+
+    if (!reconnecting) {
+      reconnecting = true;
+      setTimeout(() => {
+        reconnecting = false;
+        start().catch(console.error);
+      }, 5000);
     }
-  );
+  }
 }
 
-start().catch(error => {
-  console.error(error);
-  process.exit(1);
+process.on('uncaughtException', error => {
+  console.error('Erro não tratado:', error);
 });
+
+process.on('unhandledRejection', error => {
+  console.error('Promessa rejeitada:', error);
+});
+
+start().catch(console.error);
