@@ -2,9 +2,31 @@ const config = require('./config');
 const store = require('./store');
 const { sanitizeText, checkLink } = require('./utils');
 
-// ===================== ANTI-NUKE =====================
-const removalTimestamps = new Map(); // groupJid -> [timestamps]
+// ===================== ESTADO DE EMERGÊNCIA =====================
 let emergencyMode = false;
+let emergencyReason = '';
+let emergencyAt = null;
+
+function setEmergency(reason = 'desconhecido') {
+  emergencyMode = true;
+  emergencyReason = reason;
+  emergencyAt = new Date().toISOString();
+}
+
+function isEmergencyMode() { return emergencyMode; }
+function getEmergencyReason() { return emergencyReason; }
+function getEmergencyAt() { return emergencyAt; }
+
+function resetEmergencyMode() {
+  emergencyMode = false;
+  emergencyReason = '';
+  emergencyAt = null;
+  removalTimestamps.clear();
+  adminDemotionTracker.clear();
+}
+
+// ===================== ANTI-NUKE (remoções) =====================
+const removalTimestamps = new Map(); // groupJid -> [timestamps]
 
 function trackRemoval(groupJid, count = 1) {
   const now = Date.now();
@@ -15,46 +37,84 @@ function trackRemoval(groupJid, count = 1) {
 
   for (let i = 0; i < count; i++) list.push(now);
 
-  // Limpa entradas antigas
   const recent = list.filter(t => now - t < windowMs);
   removalTimestamps.set(groupJid, recent);
 
   if (recent.length >= config.ANTI_NUKE_THRESHOLD) {
-    emergencyMode = true;
+    setEmergency('anti_nuke_removals');
     store.addIncident('ANTI_NUKE_EMERGENCY', {
       groupJid,
       removalsInWindow: recent.length,
       windowMs,
     });
-    return true; // emergência ativada
+    return true;
   }
   return false;
 }
 
-function isEmergencyMode() {
-  return emergencyMode;
+// ===================== ANTI-ABUSO ADMINISTRATIVO =====================
+// Rastreia rebaixamentos (demote) por autor dentro de uma janela.
+const adminDemotionTracker = new Map(); // groupJid -> [{ ts, author, target }]
+
+function trackAdminDemotion(groupJid, authorJid, targets = []) {
+  const now = Date.now();
+  const windowMs = config.ADMIN_ABUSE_WINDOW_MS;
+
+  if (!adminDemotionTracker.has(groupJid)) adminDemotionTracker.set(groupJid, []);
+  const list = adminDemotionTracker.get(groupJid);
+
+  for (const t of targets) {
+    list.push({ ts: now, author: authorJid || 'desconhecido', target: t });
+  }
+
+  const recent = list.filter(e => now - e.ts < windowMs);
+  adminDemotionTracker.set(groupJid, recent);
+
+  // Agrupa por autor para não somar ações de pessoas diferentes
+  const byAuthor = new Map();
+  for (const e of recent) {
+    byAuthor.set(e.author, (byAuthor.get(e.author) || 0) + 1);
+  }
+
+  for (const [author, count] of byAuthor.entries()) {
+    if (count >= config.ADMIN_ABUSE_THRESHOLD) {
+      const affectedTargets = recent
+        .filter(e => e.author === author)
+        .map(e => e.target);
+
+      store.addIncident('ADMIN_ABUSE_DETECTED', {
+        groupJid,
+        author,
+        count,
+        windowMs,
+        targets: affectedTargets,
+      });
+
+      return {
+        triggered: true,
+        author,
+        count,
+        targets: affectedTargets,
+      };
+    }
+  }
+
+  return { triggered: false };
 }
 
-function resetEmergencyMode() {
-  emergencyMode = false;
-  removalTimestamps.clear();
+function clearAdminTracker(groupJid) {
+  adminDemotionTracker.delete(groupJid);
 }
 
-// ===================== PROTEÇÃO ADMINISTRATIVA =====================
+// ===================== PROTEÇÃO ADMINISTRATIVA (registro) =====================
 function handleAdminAction(action, groupJid, author, participants) {
-  // author: JID de quem executou (pode ser null)
-  // participants: array de JIDs afetados
   const details = {
     groupJid,
     author: author || 'desconhecido',
     participants: participants || [],
   };
-
-  if (action === 'promote') {
-    store.addIncident('ADMIN_PROMOTE', details);
-  } else if (action === 'demote') {
-    store.addIncident('ADMIN_DEMOTE', details);
-  }
+  if (action === 'promote') store.addIncident('ADMIN_PROMOTE', details);
+  else if (action === 'demote') store.addIncident('ADMIN_DEMOTE', details);
 }
 
 // ===================== ANTI-LINK =====================
@@ -72,7 +132,7 @@ function analyzeMessageForLink(text) {
 }
 
 // ===================== ANTI-SPAM =====================
-const spamTracker = new Map(); // key: groupJid + senderJid -> { timestamps, lastText, repeatCount }
+const spamTracker = new Map();
 
 function trackSpam(groupJid, senderJid, text) {
   const key = `${groupJid}:${senderJid}`;
@@ -85,17 +145,10 @@ function trackSpam(groupJid, senderJid, text) {
 
   const entry = spamTracker.get(key);
   entry.timestamps.push(now);
-
-  // Mantém apenas a janela recente
   entry.timestamps = entry.timestamps.filter(t => now - t < config.SPAM_WINDOW_MS);
 
-  // Detecta repetição
-  if (clean === entry.lastText && clean.length > 0) {
-    entry.repeatCount++;
-  } else {
-    entry.repeatCount = 1;
-    entry.lastText = clean;
-  }
+  if (clean === entry.lastText && clean.length > 0) entry.repeatCount++;
+  else { entry.repeatCount = 1; entry.lastText = clean; }
 
   const tooMany = entry.timestamps.length >= config.SPAM_MAX_MESSAGES;
   const tooRepeated = entry.repeatCount >= config.SPAM_REPEAT_LIMIT;
@@ -107,7 +160,6 @@ function trackSpam(groupJid, senderJid, text) {
       messagesInWindow: entry.timestamps.length,
       repeatCount: entry.repeatCount,
     });
-    // Reseta contadores para evitar flood de incidentes
     entry.timestamps = [];
     entry.repeatCount = 0;
     return true;
@@ -116,10 +168,20 @@ function trackSpam(groupJid, senderJid, text) {
 }
 
 module.exports = {
-  trackRemoval,
+  // emergência
+  setEmergency,
   isEmergencyMode,
+  getEmergencyReason,
+  getEmergencyAt,
   resetEmergencyMode,
+  // anti-nuke
+  trackRemoval,
+  // anti-abuso admin
+  trackAdminDemotion,
+  clearAdminTracker,
+  // admin
   handleAdminAction,
+  // link/spam
   analyzeMessageForLink,
   trackSpam,
 };
