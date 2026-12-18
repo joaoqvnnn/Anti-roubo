@@ -13,32 +13,50 @@ const config = {
   AUTH_DIR: process.env.AUTH_DIR || './auth_info_baileys',
   DATA_DIR: process.env.DATA_DIR || './data',
 
-  ANTI_NUKE_THRESHOLD: 3,
-  ANTI_NUKE_WINDOW_MS: 60_000,
-
-  ADMIN_ABUSE_THRESHOLD: 3,
-  ADMIN_ABUSE_WINDOW_MS: 60_000,
+  // 1. Proprietário
   OWNER_PROTECTION: true,
 
-  SPAM_WINDOW_MS: 10_000,
-  SPAM_MAX_MESSAGES: 5,
-  SPAM_REPEAT_LIMIT: 3,
+  // 2. Verificação periódica do bot
+  BOT_PERMISSION_CHECK_MS: 2 * 60 * 1000, // 2 minutos
 
+  // 3. Anti-Nuke
+  ANTI_NUKE_ADMIN_THRESHOLD: 4,          // 4 admins removidos
+  ANTI_NUKE_MEMBER_THRESHOLD: 5,         // 5 membros comuns removidos
+  ANTI_NUKE_WINDOW_MS: 60 * 1000,        // em 60s
+
+  // 4. Abuso administrativo
+  ADMIN_ABUSE_THRESHOLD: 3,              // 3 rebaixamentos
+  ADMIN_ABUSE_WINDOW_MS: 60 * 1000,
+
+  // 5/8. Ataque coordenado
+  COORDINATED_ACTION_THRESHOLD: 3,       // ações admin em sequência
+  COORDINATED_WINDOW_MS: 30 * 1000,
+
+  // 6. Anti-link
   ALLOWED_DOMAINS: [
     'wa.me', 'chat.whatsapp.com', 'whatsapp.com', 'youtube.com', 'youtu.be',
     'instagram.com', 'twitter.com', 'x.com', 'github.com', 'google.com',
-    'drive.google.com', 'docs.google.com', 'facebook.com', 'tiktok.com',
+    'drive.google.com', 'docs.google.com', 'facebook.com', 'tiktok.com'
   ],
   BLOCKED_DOMAINS: [
     'bit.ly', 'tinyurl.com', 'encurtador.com', 'encurtador.com.br',
     'cutt.ly', 'shorturl.at', 'rb.gy', 'is.gd', 'v.gd', 't.co',
+    'linktr.ee', 'encurta.net', 'urlz.fr', 'ow.ly', 'buff.ly'
   ],
   BLOCKED_INVITE_PATTERNS: [
     /chat\.whatsapp\.com\/[A-Za-z0-9]{10,}/i,
-    /whatsapp\.com\/channel\/[A-Za-z0-9]+/i,
+    /whatsapp\.com\/channel\/[A-Za-z0-9]+/i
   ],
+
+  // 7. Anti-spam
+  SPAM_WINDOW_MS: 10 * 1000,
+  SPAM_MAX_MESSAGES: 5,
+  SPAM_REPEAT_LIMIT: 3,
+  SPAM_STRIKE_LIMIT: 3,                  // após 3 strikes -> remoção (se bot admin)
+  SPAM_STRIKE_WINDOW_MS: 5 * 60 * 1000,
+
+  // 9. Emergência
+  EMERGENCY_AUTO_CLEAR_MS: 15 * 60 * 1000, // monitoramento intenso por 15 min
 };
 
-// PAIRING_NUMBER agora é opcional.
-// OWNER_NUMBER também não bloqueia se estiver vazio (o próprio número pareado é reconhecido via sock.user).
 module.exports = config;
