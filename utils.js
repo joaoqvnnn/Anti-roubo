@@ -3,12 +3,9 @@ const config = require('./config');
 function normalizeJid(jid) {
   if (!jid) return '';
   const str = String(jid).trim();
-  if (!str.includes('@')) {
-    return `${str.split(':')[0]}@s.whatsapp.net`;
-  }
+  if (!str.includes('@')) return `${str.split(':')[0]}@s.whatsapp.net`;
   const [user, domain] = str.split('@');
-  const userClean = user.split(':')[0]; // remove device id
-  return `${userClean}@${domain}`;
+  return `${user.split(':')[0]}@${domain}`;
 }
 
 function getPhoneNumber(jid) {
@@ -19,48 +16,41 @@ function getPhoneNumber(jid) {
 function resolveSenderNumber(jid, altJid) {
   const primary = normalizeJid(jid);
   const alt = altJid ? normalizeJid(altJid) : '';
-
-  if (alt && alt.endsWith('@s.whatsapp.net')) {
-    return getPhoneNumber(alt);
-  }
-  if (primary.endsWith('@s.whatsapp.net')) {
-    return getPhoneNumber(primary);
-  }
+  if (alt.endsWith('@s.whatsapp.net')) return getPhoneNumber(alt);
+  if (primary.endsWith('@s.whatsapp.net')) return getPhoneNumber(primary);
   return getPhoneNumber(primary);
 }
 
-/**
- * Verifica sincronamente se o JID/alt pertence ao proprietário autorizado.
- * Como PAIRING_NUMBER === OWNER_NUMBER, a própria conta do bot é o proprietário.
- * Inclui comparação com o LID da conta (sock.user.lid / creds.me.lid).
- */
-function isOwnerSync(jid, altJid, sock) {
-  const ownerPn = `${config.OWNER_NUMBER}@s.whatsapp.net`;
-  const candidates = [];
+function collectOwnIds(sock) {
+  const ids = [];
+  if (sock?.user?.id) ids.push(normalizeJid(sock.user.id));
+  if (sock?.user?.lid) ids.push(normalizeJid(sock.user.lid));
+  if (sock?.authState?.creds?.me?.id) ids.push(normalizeJid(sock.authState.creds.me.id));
+  if (sock?.authState?.creds?.me?.lid) ids.push(normalizeJid(sock.authState.creds.me.lid));
+  return ids;
+}
 
+function isOwnerSync(jid, altJid, sock) {
+  const candidates = [];
   if (jid) candidates.push(normalizeJid(jid));
   if (altJid) candidates.push(normalizeJid(altJid));
-
-  const ownIds = [];
-  if (sock?.user?.id) ownIds.push(normalizeJid(sock.user.id));
-  if (sock?.user?.lid) ownIds.push(normalizeJid(sock.user.lid));
-  if (sock?.authState?.creds?.me?.id) ownIds.push(normalizeJid(sock.authState.creds.me.id));
-  if (sock?.authState?.creds?.me?.lid) ownIds.push(normalizeJid(sock.authState.creds.me.lid));
-
+  const ownIds = collectOwnIds(sock);
   candidates.push(...ownIds);
+
+  const ownerPn = config.OWNER_NUMBER ? `${config.OWNER_NUMBER}@s.whatsapp.net` : null;
 
   for (const c of candidates) {
     if (!c) continue;
-    if (c === ownerPn) return true;
-    if (c.endsWith('@s.whatsapp.net') && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
-    if (ownIds.includes(c)) return true; // LID da própria conta
+    if (ownerPn && c === ownerPn) return true;
+    if (c.endsWith('@s.whatsapp.net') && config.OWNER_NUMBER && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
+    // Como PAIRING_NUMBER === OWNER_NUMBER, a própria conta do bot é o dono
+    if (config.PAIRING_NUMBER && config.OWNER_NUMBER &&
+        config.PAIRING_NUMBER === config.OWNER_NUMBER && ownIds.includes(c)) return true;
+    if (ownIds.includes(c)) return true;
   }
   return false;
 }
 
-/**
- * Versão assíncrona: tenta também resolver LID -> PN via mapeamento do Baileys.
- */
 async function isOwnerAsync(jid, altJid, sock) {
   if (isOwnerSync(jid, altJid, sock)) return true;
 
@@ -72,19 +62,20 @@ async function isOwnerAsync(jid, altJid, sock) {
         const userPart = norm.split('@')[0];
         const pn1 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(norm);
         if (pn1 && getPhoneNumber(pn1) === config.OWNER_NUMBER) return true;
-
         const pn2 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(userPart);
         if (pn2 && getPhoneNumber(pn2) === config.OWNER_NUMBER) return true;
-      } catch {
-        // ignora falha na resolução
-      }
+      } catch {}
     }
   }
   return false;
 }
 
-function isOwner(jid, altJid, sock) {
-  return isOwnerSync(jid, altJid, sock);
+function isBotSync(jid, altJid, sock) {
+  const ownIds = collectOwnIds(sock);
+  const candidates = [];
+  if (jid) candidates.push(normalizeJid(jid));
+  if (altJid) candidates.push(normalizeJid(altJid));
+  return candidates.some(c => c && ownIds.includes(c));
 }
 
 function sanitizeText(text) {
@@ -94,13 +85,33 @@ function sanitizeText(text) {
     .normalize('NFKC');
 }
 
-function checkLink(text) {
-  const clean = sanitizeText(text);
+function deobfuscateForLinkCheck(raw) {
+  let s = sanitizeText(raw);
+  // desofusca [.] (.) {.} e " dot "
+  s = s.replace(/\s*\[\s*\.\s*\]\s*/g, '.')
+       .replace(/\s*\(\s*\.\s*\)\s*/g, '.')
+       .replace(/\s*\{\s*\.\s*\}\s*/g, '.')
+       .replace(/\s+dot\s+/gi, '.')
+       .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\/?/gi, m => m.replace(/\s+/g, ''));
+  // junta letras separadas por espaços em URLs suspeitas
+  if (/(?:h\s*t\s*t\s*p)/i.test(raw)) {
+    s = s.replace(/([a-z0-9])\s+([a-z0-9])/gi, '$1$2');
+  }
+  return s;
+}
+
+function checkLink(rawText) {
+  const clean = deobfuscateForLinkCheck(rawText);
 
   for (const pattern of config.BLOCKED_INVITE_PATTERNS) {
     if (pattern.test(clean)) {
       return { isSuspicious: true, reason: 'convite_whatsapp', matched: clean.match(pattern)[0] };
     }
+  }
+
+  // IP direto
+  if (/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/\S*)?/i.test(clean)) {
+    return { isSuspicious: true, reason: 'ip_direto', matched: clean.match(/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}\S*/i)[0] };
   }
 
   const urlRegex = /(https?:\/\/[^\s]+)/gi;
@@ -110,6 +121,10 @@ function checkLink(text) {
     try {
       const hostname = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
 
+      if (hostname.includes('xn--')) {
+        return { isSuspicious: true, reason: 'punycode', matched: url };
+      }
+
       if (config.BLOCKED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
         return { isSuspicious: true, reason: 'encurtador', matched: url };
       }
@@ -118,10 +133,9 @@ function checkLink(text) {
         continue;
       }
 
+      // Outros domínios considerados suspeitos
       return { isSuspicious: true, reason: 'dominio_nao_permitido', matched: url };
-    } catch {
-      // URL malformada
-    }
+    } catch {}
   }
 
   return { isSuspicious: false };
@@ -133,7 +147,8 @@ module.exports = {
   resolveSenderNumber,
   isOwnerSync,
   isOwnerAsync,
-  isOwner,
+  isBotSync,
   sanitizeText,
-  checkLink,
+  deobfuscateForLinkCheck,
+  checkLink
 };
