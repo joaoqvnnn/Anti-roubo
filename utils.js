@@ -1,79 +1,108 @@
 const config = require('./config');
 
-/**
- * Normaliza JID: remove sufixo de dispositivo (:2, :3, etc.)
- * Ex.: 5544999564227:2@s.whatsapp.net -> 5544999564227@s.whatsapp.net
- */
 function normalizeJid(jid) {
   if (!jid) return '';
-  const [user, domain] = jid.split('@');
+  const str = String(jid).trim();
+  if (!str.includes('@')) {
+    return `${str.split(':')[0]}@s.whatsapp.net`;
+  }
+  const [user, domain] = str.split('@');
   const userClean = user.split(':')[0]; // remove device id
   return `${userClean}@${domain}`;
 }
 
-/**
- * Extrai o número de telefone (PN) de um JID.
- * Funciona com @s.whatsapp.net e @lid (retorna o ID LID, não o PN).
- */
 function getPhoneNumber(jid) {
   if (!jid) return '';
   return normalizeJid(jid).split('@')[0];
 }
 
-/**
- * Tenta obter o PN (phone number) a partir de um JID LID, usando participantAlt ou key.participantAlt.
- * Se não houver alternativa, retorna o próprio LID.
- */
 function resolveSenderNumber(jid, altJid) {
   const primary = normalizeJid(jid);
   const alt = altJid ? normalizeJid(altJid) : '';
 
-  // Prefere sempre o PN (termina com @s.whatsapp.net)
   if (alt && alt.endsWith('@s.whatsapp.net')) {
     return getPhoneNumber(alt);
   }
   if (primary.endsWith('@s.whatsapp.net')) {
     return getPhoneNumber(primary);
   }
-  // Se ambos forem LID, retorna o primary (não há PN disponível)
   return getPhoneNumber(primary);
 }
 
 /**
- * Verifica se o remetente é o proprietário autorizado.
- * Compara o número extraído (PN ou LID) com OWNER_NUMBER.
+ * Verifica sincronamente se o JID/alt pertence ao proprietário autorizado.
+ * Como PAIRING_NUMBER === OWNER_NUMBER, a própria conta do bot é o proprietário.
+ * Inclui comparação com o LID da conta (sock.user.lid / creds.me.lid).
  */
-function isOwner(jid, altJid) {
-  const senderNumber = resolveSenderNumber(jid, altJid);
-  return senderNumber === config.OWNER_NUMBER;
+function isOwnerSync(jid, altJid, sock) {
+  const ownerPn = `${config.OWNER_NUMBER}@s.whatsapp.net`;
+  const candidates = [];
+
+  if (jid) candidates.push(normalizeJid(jid));
+  if (altJid) candidates.push(normalizeJid(altJid));
+
+  const ownIds = [];
+  if (sock?.user?.id) ownIds.push(normalizeJid(sock.user.id));
+  if (sock?.user?.lid) ownIds.push(normalizeJid(sock.user.lid));
+  if (sock?.authState?.creds?.me?.id) ownIds.push(normalizeJid(sock.authState.creds.me.id));
+  if (sock?.authState?.creds?.me?.lid) ownIds.push(normalizeJid(sock.authState.creds.me.lid));
+
+  candidates.push(...ownIds);
+
+  for (const c of candidates) {
+    if (!c) continue;
+    if (c === ownerPn) return true;
+    if (c.endsWith('@s.whatsapp.net') && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
+    if (ownIds.includes(c)) return true; // LID da própria conta
+  }
+  return false;
 }
 
 /**
- * Sanitiza texto: remove caracteres invisíveis (zero-width, RTL, etc.)
- * e normaliza Unicode.
+ * Versão assíncrona: tenta também resolver LID -> PN via mapeamento do Baileys.
  */
+async function isOwnerAsync(jid, altJid, sock) {
+  if (isOwnerSync(jid, altJid, sock)) return true;
+
+  const rawCandidates = [jid, altJid].filter(Boolean);
+  for (const raw of rawCandidates) {
+    const norm = normalizeJid(raw);
+    if (norm.endsWith('@lid')) {
+      try {
+        const userPart = norm.split('@')[0];
+        const pn1 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(norm);
+        if (pn1 && getPhoneNumber(pn1) === config.OWNER_NUMBER) return true;
+
+        const pn2 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(userPart);
+        if (pn2 && getPhoneNumber(pn2) === config.OWNER_NUMBER) return true;
+      } catch {
+        // ignora falha na resolução
+      }
+    }
+  }
+  return false;
+}
+
+function isOwner(jid, altJid, sock) {
+  return isOwnerSync(jid, altJid, sock);
+}
+
 function sanitizeText(text) {
   if (typeof text !== 'string') return '';
   return text
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '') // invisíveis
-    .normalize('NFKC'); // normalização Unicode
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .normalize('NFKC');
 }
 
-/**
- * Verifica se uma mensagem contém link suspeito (com base nas listas de config).
- * Retorna { isSuspicious, reason, matched } ou null.
- */
 function checkLink(text) {
   const clean = sanitizeText(text);
 
-  // 1) Links de convite do WhatsApp (bloqueados por padrão)
   for (const pattern of config.BLOCKED_INVITE_PATTERNS) {
     if (pattern.test(clean)) {
       return { isSuspicious: true, reason: 'convite_whatsapp', matched: clean.match(pattern)[0] };
     }
   }
 
-  // 2) Extrai URLs
   const urlRegex = /(https?:\/\/[^\s]+)/gi;
   const urls = clean.match(urlRegex) || [];
 
@@ -81,20 +110,17 @@ function checkLink(text) {
     try {
       const hostname = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
 
-      // Domínios bloqueados (encurtadores)
       if (config.BLOCKED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
         return { isSuspicious: true, reason: 'encurtador', matched: url };
       }
 
-      // Domínios permitidos
       if (config.ALLOWED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
-        continue; // permitido
+        continue;
       }
 
-      // Qualquer outro domínio é considerado suspeito (comportamento conservador)
       return { isSuspicious: true, reason: 'dominio_nao_permitido', matched: url };
     } catch {
-      // URL malformada – ignorar ou marcar como suspeita
+      // URL malformada
     }
   }
 
@@ -105,6 +131,8 @@ module.exports = {
   normalizeJid,
   getPhoneNumber,
   resolveSenderNumber,
+  isOwnerSync,
+  isOwnerAsync,
   isOwner,
   sanitizeText,
   checkLink,
