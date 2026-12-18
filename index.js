@@ -1,4 +1,3 @@
-// index.js
 const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
   DisconnectReason,
@@ -12,7 +11,7 @@ const { createAuthState } = require('./auth');
 const { handleCommand } = require('./commands');
 const protection = require('./protection');
 const store = require('./store');
-const { resolveSenderNumber } = require('./utils');
+const { resolveSenderNumber, isOwnerAsync } = require('./utils');
 const telegram = require('./telegram');
 
 const logger = pino({ level: 'info' });
@@ -68,7 +67,6 @@ async function onPairRequest(chatId, numberArg) {
         `⏳ O código expira em ~5 minutos.`
     );
 
-    // Timer para liberar nova tentativa caso o código não seja usado
     if (pairingTimeout) clearTimeout(pairingTimeout);
     pairingTimeout = setTimeout(() => {
       if (pairingInProgress) {
@@ -92,8 +90,7 @@ async function onPairRequest(chatId, numberArg) {
     } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
       await telegram.send(
         chatId,
-        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\n` +
-          `Verifique se o número está correto e tente novamente.`
+        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\nVerifique se o número está correto e tente novamente.`
       );
     } else {
       await telegram.send(chatId, `❌ Erro: \`${msg}\``);
@@ -156,6 +153,8 @@ async function startSock() {
 
       if (connection === 'open') {
         logger.info('✅ Conectado ao WhatsApp');
+        logger.info(`👤 sock.user.id: ${sock.user?.id || 'n/d'}`);
+        logger.info(`🆔 sock.user.lid: ${sock.user?.lid || 'n/d'}`);
         reconnectAttempts = 0;
         pairingInProgress = false;
         if (pairingTimeout) {
@@ -212,6 +211,8 @@ async function startSock() {
           const groupJid = msg.key.remoteJid;
           if (!groupJid || !groupJid.endsWith('@g.us')) continue;
 
+          const fromMe = Boolean(msg.key.fromMe);
+
           const text =
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text ||
@@ -221,18 +222,27 @@ async function startSock() {
 
           if (!text) continue;
 
-          const participant = msg.key.participant;
-          const participantAlt = msg.key.participantAlt;
+          const participant = msg.key.participant || (fromMe ? sock.user?.id : undefined);
+          const participantAlt = msg.key.participantAlt || (fromMe ? sock.user?.lid : undefined);
           const senderNumber = resolveSenderNumber(participant, participantAlt);
 
-          // Comandos
-          const commandResponse = handleCommand(text, participant, participantAlt, groupJid);
+          // Verifica se é o proprietário (inclui fromMe e resolução de LID)
+          const isOwnerMsg = fromMe || (await isOwnerAsync(participant, participantAlt, sock));
+
+          // ===== COMANDOS =====
+          const commandResponse = await handleCommand(text, participant, participantAlt, groupJid, {
+            fromMe,
+            sock,
+          });
           if (commandResponse) {
             await sock.sendMessage(groupJid, { text: commandResponse }, { quoted: msg });
             continue;
           }
 
-          // Anti-link
+          // Não aplica proteção contra mensagens do proprietário/bot
+          if (isOwnerMsg) continue;
+
+          // ===== ANTI-LINK =====
           const linkResult = protection.analyzeMessageForLink(text);
           if (linkResult) {
             try {
@@ -253,7 +263,7 @@ async function startSock() {
             continue;
           }
 
-          // Anti-spam
+          // ===== ANTI-SPAM =====
           const spamDetected = protection.trackSpam(groupJid, senderNumber, text);
           if (spamDetected) {
             try {
@@ -308,14 +318,15 @@ async function startSock() {
 
         if (action === 'promote' || action === 'demote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
-          if (authorJid) {
-            const ownerCheck = resolveSenderNumber(authorJid, null) === config.OWNER_NUMBER;
-            if (!ownerCheck) {
-              const label = action === 'promote' ? 'promoção' : 'rebaixamento';
-              await sock.sendMessage(groupJid, {
-                text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
-              });
-            }
+
+          // Reconhece o proprietário mesmo quando o autor vem como LID
+          const ownerAction = authorJid ? await isOwnerAsync(authorJid, null, sock) : false;
+
+          if (authorJid && !ownerAction) {
+            const label = action === 'promote' ? 'promoção' : 'rebaixamento';
+            await sock.sendMessage(groupJid, {
+              text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
+            });
           }
         }
 
@@ -341,7 +352,6 @@ logger.info('🚀 Iniciando bot ANTI-ROUBO...');
 logger.info(`📞 Número de pareamento: ${config.PAIRING_NUMBER}`);
 logger.info(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
 
-// Telegram primeiro (para notificar sobre pareamento)
 const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_OWNER_ID, {
   onPair: onPairRequest,
   onStatus: onStatusRequest,
@@ -359,7 +369,6 @@ telegram.sendOwner(
 
 startSock();
 
-// Encerramento gracioso
 process.on('SIGINT', () => {
   logger.info('🛑 Encerrando bot (SIGINT)...');
   process.exit(0);
