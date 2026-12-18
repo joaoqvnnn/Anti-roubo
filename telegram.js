@@ -1,4 +1,3 @@
-// telegram.js
 const TelegramBot = require('node-telegram-bot-api');
 const pino = require('pino');
 
@@ -7,10 +6,6 @@ const logger = pino({ level: 'info' });
 let bot = null;
 let ownerId = 0;
 
-/**
- * Inicializa o bot do Telegram e registra os handlers.
- * Só aceita comandos do ID numérico configurado em TELEGRAM_OWNER_ID.
- */
 function setup(token, owner, handlers) {
   if (!token || !owner) {
     logger.warn('⚠️ Telegram não configurado. Defina TELEGRAM_BOT_TOKEN e TELEGRAM_OWNER_ID.');
@@ -30,8 +25,8 @@ function setup(token, owner, handlers) {
       msg.chat.id,
       '🤖 *Bot ANTI-ROUBO*\n\n' +
         'Comandos:\n' +
-        '• /pair — gerar código de pareamento do WhatsApp\n' +
-        '• /pair 5544999564227 — parear um número específico\n' +
+        '• /pair 5544999564227 — gerar código para QUALQUER número\n' +
+        '• /pair — usar o número padrão configurado (se existir)\n' +
         '• /status — estado atual da conexão\n' +
         '• /help — instruções completas'
     );
@@ -43,13 +38,12 @@ function setup(token, owner, handlers) {
       msg.chat.id,
       '📖 *Ajuda*\n\n' +
         '*1. Pareamento*\n' +
-        'Envie /pair para gerar um código de 8 dígitos.\n' +
-        'No WhatsApp do número configurado:\n' +
-        '  Configurações → Dispositivos vinculados → Vincular com número de telefone → digite o código.\n\n' +
+        'Envie `/pair 5544999564227` (ou qualquer outro número com DDI+DDD).\n' +
+        'O código de 8 dígitos será enviado aqui.\n\n' +
+        'No WhatsApp do número escolhido:\n' +
+        'Configurações → Dispositivos vinculados → Vincular com número de telefone → digite o código.\n\n' +
         '*2. Rate limit*\n' +
-        'O WhatsApp permite ~5 tentativas por hora. Se receber erro de rate limit, aguarde 15–40 minutos sem reiniciar o bot.\n\n' +
-        '*3. Reset*\n' +
-        'Se a sessão cair (loggedOut), apague manualmente a pasta de autenticação no servidor e use /pair novamente.'
+        'Se o WhatsApp retornar `rate-overlimit`, aquele número ficou temporariamente bloqueado pelo próprio WhatsApp. Tente novamente depois ou use `/pair <outro_numero>`.'
     );
   });
 
