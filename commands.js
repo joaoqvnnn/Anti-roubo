@@ -1,6 +1,5 @@
 const config = require('./config');
 const store = require('./store');
-const protection = require('./protection');
 const { isOwnerAsync } = require('./utils');
 
 async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {}) {
@@ -15,6 +14,7 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
   if (!validCommands.includes(command)) return null;
 
   const { fromMe = false, sock = null } = opts;
+
   const authorized = fromMe ? true : await isOwnerAsync(senderJid, senderAltJid, sock);
   if (!authorized) return '⛔ Você não tem autorização para executar comandos.';
   if (code !== config.GUARD_CODE) return '❌ Código inválido.';
@@ -24,96 +24,98 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
       if (!groupJid || !groupJid.endsWith('@g.us')) {
         return '⚠️ Este comando deve ser executado dentro de um grupo.';
       }
-
-      const wasGuarded = store.isGroupGuarded(groupJid);
+      const was = store.isGroupGuarded(groupJid);
       store.bindGroup(groupJid);
-      store.addIncident('GUARD_ACTIVATED', {
-        groupJid,
-        activatedBy: senderJid || 'owner',
-        wasAlreadyGuarded: wasGuarded,
-      });
+      store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid || 'owner', wasAlreadyGuarded: was });
 
-      let adminWarning = '';
+      let botInfo = '';
       try {
         const meta = await sock.groupMetadata(groupJid);
-        const botNumber = (sock.user?.id || '').split(':')[0].split('@')[0];
-        const botParticipant = meta.participants.find(p => {
-          const pid = (p.id || '').split(':')[0].split('@')[0];
-          return pid === botNumber;
+        const botPn = (sock.user?.id || '').split(':')[0].split('@')[0];
+        const botLid = (sock.user?.lid || '').split(':')[0].split('@')[0];
+        const botP = meta.participants.find(p => {
+          const id = (p.id || '').split(':')[0].split('@')[0];
+          const lid = (p.lid || p.phoneNumber || '').split(':')[0].split('@')[0];
+          return id === botPn || id === botLid || lid === botPn || lid === botLid;
         });
-        const isAdmin = botParticipant &&
-          (botParticipant.admin === 'admin' || botParticipant.admin === 'superadmin');
-        if (!isAdmin) {
-          adminWarning = '\n\n⚠️ *Atenção*: o bot *não é administrador* deste grupo. Ele vai detectar links, spam e abusos administrativos, mas *não conseguirá apagar mensagens nem reverter rebaixamentos* até ser promovido a admin.';
-        }
+        const isAdmin = botP && (botP.admin === 'admin' || botP.admin === 'superadmin');
+        store.updateGroupState(groupJid, { botIsAdmin: Boolean(isAdmin) });
+        botInfo = isAdmin
+          ? '\n🛡️ Permissões do bot: *Administrador* (pode apagar, rebaixar e conter).'
+          : '\n⚠️ Permissões do bot: *Participante comum*. Promova o bot a admin para ações de contenção.';
       } catch (e) {
-        adminWarning = `\n\n⚠️ Não foi possível verificar se o bot é admin: ${e.message}`;
-      }
-
-      if (wasGuarded) {
-        return `✅ Proteção já estava ativa neste grupo.\n🔗 Grupo: ${groupJid}\n\nMódulos ativos: Anti-Nuke, Anti-Link, Anti-Spam, Proteção Admin.${adminWarning}`;
+        botInfo = `\n⚠️ Não foi possível verificar permissões do bot: ${e.message}`;
       }
 
       return (
         `✅ *Proteção ativada!*\n` +
-        `🔗 Grupo vinculado: ${groupJid}\n\n` +
+        `🔗 Grupo vinculado: ${groupJid}\n` +
+        botInfo + `\n\n` +
         `*Módulos ativos:*\n` +
-        `• 🛡️ Anti-Nuke (remoções em massa)\n` +
-        `• ⚖️ Anti-Abuso Admin (rebaixamentos em massa)\n` +
-        `• 🔗 Anti-Link (links suspeitos)\n` +
-        `• 💬 Anti-Spam (flood/repetição)\n` +
-        `• 👑 Proteção do Dono\n` +
-        adminWarning
+        `• 👑 Proteção do proprietário\n` +
+        `• 🤖 Autoconsciência e verificação de permissões\n` +
+        `• 🛡️ Anti-Nuke (4 admins ou 5 membros em 60s)\n` +
+        `• ⚖️ Anti-Abuso Admin (3 rebaixamentos em 60s)\n` +
+        `• 🚨 Detecção de ataque coordenado\n` +
+        `• 🔗 Anti-Link avançado\n` +
+        `• 💬 Anti-Spam proporcional`
       );
     }
 
     case '/status':
-      return generateStatusResponse(groupJid);
+      return generateStatus(groupJid);
     case '/config':
-      return generateConfigResponse();
+      return generateConfig();
     default:
       return null;
   }
 }
 
-function generateStatusResponse(groupJid) {
-  const emergency = protection.isEmergencyMode();
-  const reason = protection.getEmergencyReason();
-  const incidentCount = store.getIncidentCount();
-  const boundGroup = store.getBoundGroup();
-  const guardedGroups = store.getGuardedGroups();
-  const currentGuarded = groupJid ? store.isGroupGuarded(groupJid) : false;
-  const on = currentGuarded ? '🟢 Ativo' : '⚪ Inativo (use /guard)';
+function generateStatus(groupJid) {
+  const st = groupJid ? store.getGroupState(groupJid) : null;
+  const guarded = groupJid ? store.isGroupGuarded(groupJid) : false;
+  const emergency = st?.emergency;
+  const botAdmin = st?.botIsAdmin;
+  const groups = store.getGuardedGroups();
 
-  const lines = [
+  const on = guarded ? '🟢 Ativo' : '⚪ Inativo (use /guard GUARD1)';
+
+  return [
     '📊 *STATUS DO BOT ANTI-ROUBO*',
     '',
-    `🚨 Modo de emergência: ${emergency ? `🔴 ATIVO (${reason || 'motivo n/d'})` : '🟢 Inativo'}`,
-    `🔗 Anti-link: ${on}`,
-    `💬 Anti-spam: ${on}`,
-    `🛡️ Anti-nuke: ${on}`,
-    `⚖️ Anti-abuso admin: ${on}`,
-    `👑 Proteção do dono: ${config.OWNER_PROTECTION ? '🟢 Ativa' : '⚪ Desativada'}`,
+    `🔒 Proteção neste grupo: ${on}`,
+    `🚨 Modo de emergência: ${emergency ? `🔴 ATIVO (${st.emergencyReason})` : '🟢 Inativo'}`,
+    `🤖 Bot é admin: ${botAdmin === true ? '🟢 Sim' : botAdmin === false ? '🔴 Não' : '⚪ Não verificado'}`,
+    `👑 Proteção do proprietário: ${config.OWNER_PROTECTION ? '🟢 Ativa' : '⚪ Desativada'}`,
     '',
-    `👥 Grupos protegidos: ${guardedGroups.length}`,
-    `📌 Último grupo vinculado: ${boundGroup || 'nenhum'}`,
-    `📋 Total de incidentes: ${incidentCount}`,
-  ];
-  return lines.join('\n');
+    `🛡️ Anti-Nuke: ${on}`,
+    `⚖️ Anti-Abuso Admin: ${on}`,
+    `🚨 Anti-Ataque Coordenado: ${on}`,
+    `🔗 Anti-Link: ${on}`,
+    `💬 Anti-Spam: ${on}`,
+    '',
+    `👥 Grupos protegidos: ${groups.length}`,
+    `📌 Último grupo vinculado: ${store.getBoundGroup() || 'nenhum'}`,
+    `📋 Total de incidentes: ${store.getIncidentCount()}`
+  ].join('\n');
 }
 
-function generateConfigResponse() {
+function generateConfig() {
   return [
     '⚙️ *CONFIGURAÇÕES ATUAIS*',
-    `🔢 Número de pareamento: ${config.PAIRING_NUMBER}`,
-    `👑 Número autorizado: ${config.OWNER_NUMBER}`,
+    `🔢 Número de pareamento: ${config.PAIRING_NUMBER || 'via /pair'}`,
+    `👑 Número autorizado: ${config.OWNER_NUMBER || 'conta pareada'}`,
     `🔑 Código GUARD: ${config.GUARD_CODE}`,
-    `🚫 Anti-nuke: ${config.ANTI_NUKE_THRESHOLD} remoções em ${config.ANTI_NUKE_WINDOW_MS / 1000}s`,
-    `⚖️ Anti-abuso admin: ${config.ADMIN_ABUSE_THRESHOLD} rebaixamentos em ${config.ADMIN_ABUSE_WINDOW_MS / 1000}s`,
-    `👑 Proteção do dono: ${config.OWNER_PROTECTION ? 'Ativa' : 'Desativada'}`,
-    `💬 Anti-spam: ${config.SPAM_MAX_MESSAGES} msgs em ${config.SPAM_WINDOW_MS / 1000}s`,
+    '',
+    `🛡️ Anti-Nuke admins: ${config.ANTI_NUKE_ADMIN_THRESHOLD} em ${config.ANTI_NUKE_WINDOW_MS / 1000}s`,
+    `🛡️ Anti-Nuke membros: ${config.ANTI_NUKE_MEMBER_THRESHOLD} em ${config.ANTI_NUKE_WINDOW_MS / 1000}s`,
+    `⚖️ Anti-Abuso admin: ${config.ADMIN_ABUSE_THRESHOLD} rebaixamentos em ${config.ADMIN_ABUSE_WINDOW_MS / 1000}s`,
+    `🚨 Ataque coordenado: ${config.COORDINATED_ACTION_THRESHOLD} ações em ${config.COORDINATED_WINDOW_MS / 1000}s`,
+    `🤖 Verificação do bot: a cada ${config.BOT_PERMISSION_CHECK_MS / 1000}s`,
+    `💬 Anti-Spam: ${config.SPAM_MAX_MESSAGES} msgs/${config.SPAM_WINDOW_MS / 1000}s, ${config.SPAM_REPEAT_LIMIT} repetidas`,
+    `💬 Strikes para remoção: ${config.SPAM_STRIKE_LIMIT} em ${config.SPAM_STRIKE_WINDOW_MS / 60000} min`,
     `🔗 Domínios permitidos: ${config.ALLOWED_DOMAINS.length}`,
-    `⛔ Domínios bloqueados: ${config.BLOCKED_DOMAINS.length}`,
+    `⛔ Domínios bloqueados: ${config.BLOCKED_DOMAINS.length}`
   ].join('\n');
 }
 
