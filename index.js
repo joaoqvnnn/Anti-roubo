@@ -17,9 +17,10 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const OWNER_NUMBER = String(process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const PAIRING_NUMBER = String(process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
+const GUARD_CODE = String(process.env.GUARD_CODE || '').trim().toUpperCase();
 
-if (!OWNER_NUMBER || !PAIRING_NUMBER) {
-  console.error('Configure OWNER_NUMBER e PAIRING_NUMBER no Render.');
+if (!OWNER_NUMBER || !PAIRING_NUMBER || !GUARD_CODE) {
+  console.error('Configure OWNER_NUMBER, PAIRING_NUMBER e GUARD_CODE no Render.');
   process.exit(1);
 }
 
@@ -229,7 +230,9 @@ async function botIsAdmin(groupId) {
 }
 
 async function handleCommand(groupId, sender, text) {
-  const command = text.trim().split(/\s+/)[0].toLowerCase();
+  const parts = text.trim().split(/\s+/);
+  const command = parts[0].toLowerCase();
+  const suppliedCode = String(parts[1] || '').trim().toUpperCase();
 
   if (!['/guard', '/status', '/config'].includes(command)) {
     return false;
@@ -237,6 +240,11 @@ async function handleCommand(groupId, sender, text) {
 
   if (!isOwner(sender)) {
     await sendText(groupId, '⛔ Você não tem autorização para executar comandos.');
+    return true;
+  }
+
+  if (suppliedCode !== GUARD_CODE) {
+    await sendText(groupId, '🔐 Código administrativo inválido ou ausente.');
     return true;
   }
 
@@ -472,8 +480,6 @@ async function start() {
     sock.ev.on('connection.update', async update => {
       const { connection, lastDisconnect, qr } = update;
 
-      // O QR é usado somente como sinal para solicitar o código.
-      // O QR não é exibido.
       if (qr && !authState.creds.registered && !pairingRequested) {
         pairingRequested = true;
 
@@ -482,12 +488,11 @@ async function start() {
 
           console.log('');
           console.log('====================================');
-          console.log('🔐 CÓDIGO DE PAREAMENTO DO WHATSAPP');
+          console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP');
           console.log(code);
           console.log('====================================');
-          console.log('Digite esse código no WhatsApp da conta colombiana.');
+          console.log('Digite o código no WhatsApp da conta conectada.');
           console.log('');
-
         } catch (error) {
           pairingRequested = false;
           console.error('Erro ao gerar código de pareamento:', error.message);
@@ -495,8 +500,8 @@ async function start() {
       }
 
       if (connection === 'open') {
-        console.log('✅ WhatsApp conectado com sucesso.');
-        console.log('🛡️ ANTI-ROUBO iniciado.');
+        console.log('WhatsApp conectado com sucesso.');
+        console.log('ANTI-ROUBO iniciado.');
         pairingRequested = false;
       }
 
@@ -504,7 +509,6 @@ async function start() {
         const code = lastDisconnect?.error?.output?.statusCode;
 
         console.log('Conexão encerrada. Código:', code);
-
         starting = false;
 
         if (code === DisconnectReason.loggedOut) {
@@ -512,7 +516,6 @@ async function start() {
           return;
         }
 
-        // 515 é um reinício solicitado pelo fluxo de pareamento.
         if (!reconnecting) {
           reconnecting = true;
 
