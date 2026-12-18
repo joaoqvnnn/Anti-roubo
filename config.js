@@ -5,7 +5,6 @@ const config = {
   OWNER_NUMBER: (process.env.OWNER_NUMBER || '').replace(/\D/g, ''),
   GUARD_CODE: process.env.GUARD_CODE || 'GUARD1',
 
-  // Telegram (controle remoto)
   TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN || '',
   TELEGRAM_OWNER_ID: process.env.TELEGRAM_OWNER_ID
     ? parseInt(process.env.TELEGRAM_OWNER_ID, 10)
@@ -14,8 +13,16 @@ const config = {
   AUTH_DIR: process.env.AUTH_DIR || './auth_info_baileys',
   DATA_DIR: process.env.DATA_DIR || './data',
 
+  // Anti-nuke (remoções em massa)
   ANTI_NUKE_THRESHOLD: 3,
   ANTI_NUKE_WINDOW_MS: 60_000,
+
+  // Anti-abuso administrativo (rebaixamentos em massa por não-dono)
+  ADMIN_ABUSE_THRESHOLD: 3,
+  ADMIN_ABUSE_WINDOW_MS: 60_000,
+  OWNER_PROTECTION: true,
+
+  // Anti-spam
   SPAM_WINDOW_MS: 10_000,
   SPAM_MAX_MESSAGES: 5,
   SPAM_REPEAT_LIMIT: 3,
