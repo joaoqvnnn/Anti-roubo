@@ -5,40 +5,38 @@ import path from 'node:path';
 import pino from 'pino';
 
 import makeWASocket, {
-  useMultiFileAuthState
+  useMultiFileAuthState,
+  DisconnectReason
 } from '@whiskeysockets/baileys';
 
-// ==========================================
+// ========================================
 // CONFIGURAÇÃO
-// ==========================================
+// ========================================
 
 const OWNER_NUMBER = String(process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const PAIRING_NUMBER = String(process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 const GUARD_CODE = String(process.env.GUARD_CODE || 'GUARD1').trim();
 
-// Pasta nova para não reaproveitar a sessão colombiana.
 const AUTH_DIR = './auth_info_parana';
-
 const DATA_DIR = './data';
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 
 const logger = pino({ level: 'silent' });
 
 if (!OWNER_NUMBER || !PAIRING_NUMBER) {
-  console.error('ERRO: configure OWNER_NUMBER e PAIRING_NUMBER no Render.');
+  console.error('ERRO: configure OWNER_NUMBER e PAIRING_NUMBER.');
   process.exit(1);
 }
 
-// Agora os dois números PODEM ser iguais.
 if (OWNER_NUMBER !== PAIRING_NUMBER) {
-  console.warn('ATENÇÃO: proprietário e conta conectada estão diferentes.');
+  console.warn('Aviso: número autorizado e número conectado são diferentes.');
 }
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-// ==========================================
+// ========================================
 // ESTADO
-// ==========================================
+// ========================================
 
 const defaultState = {
   groupId: null,
@@ -80,9 +78,9 @@ function saveState() {
   }
 }
 
-// ==========================================
+// ========================================
 // IDENTIFICAÇÃO
-// ==========================================
+// ========================================
 
 function digits(value) {
   return String(value || '').replace(/\D/g, '');
@@ -120,8 +118,6 @@ function getSenderCandidates(message) {
 }
 
 async function getSenderNumber(message, sock) {
-  // Quando a própria conta conectada envia o comando,
-  // o remetente é a identidade da conta do bot.
   if (message?.key?.fromMe) {
     const ownNumber = jidToNumber(sock.user?.id);
     if (ownNumber) return ownNumber;
@@ -134,8 +130,6 @@ async function getSenderNumber(message, sock) {
     if (number) return number;
   }
 
-  // Tenta resolver LID para número, quando a biblioteca
-  // disponibilizar esse mapeamento.
   for (const candidate of candidates) {
     if (!String(candidate).endsWith('@lid')) continue;
 
@@ -188,9 +182,9 @@ async function sendText(sock, groupId, text) {
   }
 }
 
-// ==========================================
+// ========================================
 // INCIDENTES
-// ==========================================
+// ========================================
 
 function addIncident(type, description, author = '', target = '') {
   state.incidents.unshift({
@@ -205,9 +199,9 @@ function addIncident(type, description, author = '', target = '') {
   saveState();
 }
 
-// ==========================================
+// ========================================
 // COMANDOS
-// ==========================================
+// ========================================
 
 async function handleCommand(sock, message, groupId, text) {
   const parts = text.trim().split(/\s+/);
@@ -222,10 +216,10 @@ async function handleCommand(sock, message, groupId, text) {
   const senderNumber = await getSenderNumber(message, sock);
 
   console.log('Comando recebido:', command);
-  console.log('Identificadores do remetente:', candidates);
+  console.log('Identificadores:', candidates);
   console.log('Número identificado:', senderNumber || 'NÃO IDENTIFICADO');
   console.log('Número autorizado:', OWNER_NUMBER);
-  console.log('Mensagem enviada pela própria conta:', Boolean(message.key?.fromMe));
+  console.log('fromMe:', Boolean(message.key?.fromMe));
 
   if (senderNumber !== OWNER_NUMBER) {
     await sendText(
@@ -233,7 +227,6 @@ async function handleCommand(sock, message, groupId, text) {
       groupId,
       '⛔ Você não tem autorização para executar comandos.'
     );
-
     return true;
   }
 
@@ -241,9 +234,8 @@ async function handleCommand(sock, message, groupId, text) {
     await sendText(
       sock,
       groupId,
-      '🔐 Código incorreto. Use o código administrativo configurado.'
+      '🔐 Código incorreto. Confira o código administrativo.'
     );
-
     return true;
   }
 
@@ -254,14 +246,12 @@ async function handleCommand(sock, message, groupId, text) {
         groupId,
         '⛔ Este bot já está vinculado a outro grupo.'
       );
-
       return true;
     }
 
     state.groupId = groupId;
     state.enabled = true;
     state.emergencyMode = false;
-
     saveState();
 
     addIncident('GUARD', 'Proteção ativada pelo proprietário.');
@@ -284,7 +274,7 @@ async function handleCommand(sock, message, groupId, text) {
       `Grupo vinculado: ${state.groupId === groupId ? 'SIM' : 'NÃO'}`,
       `Anti-link: ${state.antiLink ? 'ATIVADO' : 'DESATIVADO'}`,
       `Anti-spam: ${state.antiSpam ? 'ATIVADO' : 'DESATIVADO'}`,
-      `Incidentes registrados: ${state.incidents.length}`
+      `Incidentes: ${state.incidents.length}`
     ].join('\n');
 
     await sendText(sock, groupId, status);
@@ -300,8 +290,8 @@ async function handleCommand(sock, message, groupId, text) {
       `Anti-spam: ${state.antiSpam ? 'ON' : 'OFF'}`,
       `Excluir links suspeitos: ${state.deleteSuspiciousLinks ? 'SIM' : 'NÃO'}`,
       `Limite de remoções monitoradas: ${state.nukeLimit}`,
-      `Janela de monitoramento: ${state.nukeWindowSeconds} segundos`,
-      `Administradores confiáveis cadastrados: ${state.trustedAdmins.length}`,
+      `Janela: ${state.nukeWindowSeconds} segundos`,
+      `Administradores confiáveis: ${state.trustedAdmins.length}`,
       `Links permitidos: ${state.allowedLinks.length}`,
       `Links bloqueados: ${state.blockedLinks.length}`
     ].join('\n');
@@ -313,9 +303,9 @@ async function handleCommand(sock, message, groupId, text) {
   return true;
 }
 
-// ==========================================
+// ========================================
 // ANTI-LINK
-// ==========================================
+// ========================================
 
 function normalizeText(text) {
   return String(text || '')
@@ -327,9 +317,7 @@ function normalizeText(text) {
 }
 
 function extractLinks(text) {
-  const normalized = normalizeText(text);
-
-  return normalized.match(
+  return normalizeText(text).match(
     /(?:https?:\/\/|www\.)[^\s<>"']+|(?:chat\.whatsapp\.com|wa\.me)\/[^\s<>"']+/gi
   ) || [];
 }
@@ -365,9 +353,9 @@ function isSuspiciousLink(link) {
   return shorteners.includes(domain);
 }
 
-// ==========================================
+// ========================================
 // ANTI-SPAM
-// ==========================================
+// ========================================
 
 function checkSpam(sender, text) {
   if (!state.antiSpam || !sender || !text) return false;
@@ -388,9 +376,9 @@ function checkSpam(sender, text) {
   return state.spam[sender].length >= 6;
 }
 
-// ==========================================
+// ========================================
 // ADMINISTRADOR DO BOT
-// ==========================================
+// ========================================
 
 async function isBotAdmin(sock, groupId) {
   try {
@@ -398,12 +386,12 @@ async function isBotAdmin(sock, groupId) {
     const botNumber = jidToNumber(sock.user?.id);
 
     return metadata.participants.some(participant => {
-      const participantNumber =
+      const number =
         jidToNumber(participant.id) ||
         jidToNumber(participant.phoneNumber);
 
       return (
-        participantNumber === botNumber &&
+        number === botNumber &&
         (
           participant.admin === 'admin' ||
           participant.admin === 'superadmin'
@@ -416,9 +404,9 @@ async function isBotAdmin(sock, groupId) {
   }
 }
 
-// ==========================================
+// ========================================
 // MENSAGENS RECEBIDAS
-// ==========================================
+// ========================================
 
 async function handleIncomingMessage(sock, message) {
   if (!message?.message) return;
@@ -431,8 +419,6 @@ async function handleIncomingMessage(sock, message) {
 
   const isCommand = /^\/(guard|status|config)(\s|$)/i.test(text);
 
-  // Mensagens comuns enviadas pela própria conta são ignoradas.
-  // Comandos enviados pela própria conta continuam permitidos.
   if (message.key?.fromMe && !isCommand) return;
 
   const senderNumber = await getSenderNumber(message, sock);
@@ -440,33 +426,22 @@ async function handleIncomingMessage(sock, message) {
   console.log('Mensagem recebida no grupo:', groupId);
   console.log('Remetente identificado:', senderNumber || 'NÃO IDENTIFICADO');
 
-  const commandHandled = await handleCommand(
-    sock,
-    message,
-    groupId,
-    text
-  );
-
-  if (commandHandled) return;
+  const handled = await handleCommand(sock, message, groupId, text);
+  if (handled) return;
 
   if (!state.groupId || groupId !== state.groupId) return;
-  if (!state.enabled) return;
-
-  // Não processar mensagens da própria conta como spam ou link.
-  if (message.key?.fromMe) return;
+  if (!state.enabled || message.key?.fromMe) return;
 
   if (state.antiLink) {
     const links = extractLinks(text);
-    const suspiciousLinks = links.filter(isSuspiciousLink);
+    const suspicious = links.filter(isSuspiciousLink);
 
-    if (suspiciousLinks.length > 0) {
+    if (suspicious.length > 0) {
       const botAdmin = await isBotAdmin(sock, groupId);
 
       if (state.deleteSuspiciousLinks && botAdmin) {
         try {
-          await sock.sendMessage(groupId, {
-            delete: message.key
-          });
+          await sock.sendMessage(groupId, { delete: message.key });
         } catch (error) {
           console.error('Erro ao excluir link:', error.message);
         }
@@ -474,7 +449,7 @@ async function handleIncomingMessage(sock, message) {
 
       addIncident(
         'LINK_SUSPEITO',
-        `Link suspeito: ${suspiciousLinks.join(', ')}`,
+        `Link suspeito: ${suspicious.join(', ')}`,
         senderNumber
       );
 
@@ -493,19 +468,13 @@ async function handleIncomingMessage(sock, message) {
 
     if (botAdmin) {
       try {
-        await sock.sendMessage(groupId, {
-          delete: message.key
-        });
+        await sock.sendMessage(groupId, { delete: message.key });
       } catch (error) {
         console.error('Erro ao excluir spam:', error.message);
       }
     }
 
-    addIncident(
-      'SPAM',
-      'Possível envio repetitivo de mensagens.',
-      senderNumber
-    );
+    addIncident('SPAM', 'Possível envio repetitivo de mensagens.', senderNumber);
 
     await sendText(
       sock,
@@ -515,9 +484,9 @@ async function handleIncomingMessage(sock, message) {
   }
 }
 
-// ==========================================
+// ========================================
 // MONITORAMENTO DE PARTICIPANTES
-// ==========================================
+// ========================================
 
 async function handleParticipantUpdate(sock, update) {
   const groupId = update.id;
@@ -597,9 +566,9 @@ async function handleParticipantUpdate(sock, update) {
   }
 }
 
-// ==========================================
-// CONEXÃO
-// ==========================================
+// ========================================
+// CONEXÃO E PAREAMENTO
+// ========================================
 
 let reconnectTimer = null;
 let starting = false;
@@ -607,6 +576,9 @@ let starting = false;
 async function startBot() {
   if (starting) return;
   starting = true;
+
+  let pairingRequested = false;
+  let pairingTimer = null;
 
   try {
     const { state: authState, saveCreds } =
@@ -618,13 +590,16 @@ async function startBot() {
       printQRInTerminal: false,
       browser: ['ANTI-ROUBO', 'Chrome', '1.0.0'],
       markOnlineOnConnect: false,
-      syncFullHistory: false
+      syncFullHistory: false,
+      emitOwnEvents: true,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000
     });
 
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      console.log('Evento de mensagens recebido. Tipo:', type);
+      console.log('Evento de mensagens. Tipo:', type);
 
       for (const message of messages || []) {
         try {
@@ -644,65 +619,98 @@ async function startBot() {
     });
 
     sock.ev.on('connection.update', async update => {
-      const { connection, lastDisconnect } = update;
+      const { connection, lastDisconnect, qr } = update;
 
-      if (connection === 'connecting') {
-        console.log('Conectando ao WhatsApp...');
+      console.log('Atualização da conexão:', {
+        connection,
+        qrReceived: Boolean(qr),
+        statusCode: lastDisconnect?.error?.output?.statusCode,
+        error: lastDisconnect?.error?.message
+      });
+
+      if (
+        (connection === 'connecting' || Boolean(qr)) &&
+        !authState.creds.registered &&
+        !pairingRequested
+      ) {
+        pairingRequested = true;
+
+        pairingTimer = setTimeout(async () => {
+          try {
+            console.log('Solicitando código de pareamento...');
+
+            const pairingCode = await sock.requestPairingCode(
+              PAIRING_NUMBER
+            );
+
+            console.log('');
+            console.log('================================');
+            console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP');
+            console.log(pairingCode);
+            console.log('================================');
+            console.log('');
+          } catch (error) {
+            console.error(
+              'Erro ao solicitar pareamento:',
+              error.message
+            );
+          }
+        }, 2000);
       }
 
       if (connection === 'open') {
+        if (pairingTimer) clearTimeout(pairingTimer);
+
         console.log('WhatsApp conectado com sucesso.');
         console.log('ANTI-ROUBO iniciado.');
         console.log('Conta conectada:', jidToNumber(sock.user?.id));
         console.log('Proprietário autorizado:', OWNER_NUMBER);
+
         starting = false;
       }
 
       if (connection === 'close') {
+        if (pairingTimer) clearTimeout(pairingTimer);
+
         const statusCode =
           lastDisconnect?.error?.output?.statusCode;
 
         console.log('Conexão encerrada. Código:', statusCode);
+        console.log(
+          'Detalhe:',
+          lastDisconnect?.error?.message || 'Sem detalhe'
+        );
 
         starting = false;
 
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.error(
+            'WhatsApp desconectado da sessão. É necessário novo pareamento.'
+          );
+          return;
+        }
+
         if (reconnectTimer) clearTimeout(reconnectTimer);
 
-        reconnectTimer = setTimeout(startBot, 3000);
+        reconnectTimer = setTimeout(() => {
+          startBot();
+        }, 3000);
       }
     });
-
-    if (!authState.creds.registered) {
-      try {
-        console.log('Solicitando código de pareamento...');
-
-        const pairingCode = await sock.requestPairingCode(
-          PAIRING_NUMBER
-        );
-
-        console.log('');
-        console.log('================================');
-        console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP');
-        console.log(pairingCode);
-        console.log('================================');
-        console.log('');
-      } catch (error) {
-        console.error('Erro ao solicitar pareamento:', error.message);
-      }
-    }
 
   } catch (error) {
     console.error('Erro ao iniciar o bot:', error);
     starting = false;
 
     if (reconnectTimer) clearTimeout(reconnectTimer);
+
     reconnectTimer = setTimeout(startBot, 5000);
   }
 }
 
-// ==========================================
+// ========================================
 // INICIAR
-// ==========================================
+// ========================================
 
 console.log('Iniciando ANTI-ROUBO...');
 console.log('Número de conexão:', PAIRING_NUMBER);
