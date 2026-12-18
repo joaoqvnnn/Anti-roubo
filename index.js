@@ -6,7 +6,6 @@ const {
   fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
-const { proto } = require('@whiskeysockets/baileys');
 
 const config = require('./config');
 const { createAuthState } = require('./auth');
@@ -14,6 +13,7 @@ const { handleCommand } = require('./commands');
 const protection = require('./protection');
 const store = require('./store');
 const { resolveSenderNumber } = require('./utils');
+const telegram = require('./telegram');
 
 const logger = pino({ level: 'info' });
 
@@ -21,98 +21,106 @@ let sock = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
-let pairingCodeRequested = false;
-let pairingRequestInProgress = false;
-let pairingRetryCount = 0;
-let lastPairingAttemptAt = 0;
+let pairingInProgress = false;
+let pairingTimeout = null;
 
-const PAIRING_MIN_INTERVAL_MS = 30_000; // 30 segundos entre tentativas
-const PAIRING_MAX_RETRIES = 5;
-const PAIRING_BACKOFF_BASE_MS = 60_000; // 1 minuto de base para backoff
+// ========== HANDLERS DO TELEGRAM ==========
 
-/**
- * Resolve um JID LID para PN usando o mapeamento interno do Baileys.
- */
-async function resolveLidToPn(jid) {
-  if (!jid || !jid.endsWith('@lid')) return null;
-  try {
-    const pnJid = await sock.signalRepository.lidMapping.getPNForLID(jid);
-    return pnJid || null;
-  } catch {
-    return null;
-  }
-}
+async function onPairRequest(chatId, numberArg) {
+  const number = (numberArg || config.PAIRING_NUMBER || '').replace(/\D/g, '');
 
-async function isOwnerAuthor(authorJid) {
-  if (!authorJid) return false;
-  if (authorJid.endsWith('@s.whatsapp.net')) {
-    return resolveSenderNumber(authorJid, null) === config.OWNER_NUMBER;
-  }
-  if (authorJid.endsWith('@lid')) {
-    const pnJid = await resolveLidToPn(authorJid);
-    if (pnJid) return resolveSenderNumber(pnJid, null) === config.OWNER_NUMBER;
-  }
-  return false;
-}
-
-/**
- * Solicita o código de pareamento com controle de rate limit.
- * - Respeita intervalo mínimo de 30s entre tentativas.
- * - Aplica backoff exponencial em caso de rate-overlimit.
- * - Limita o número de tentativas para não piorar o bloqueio.
- */
-async function requestPairingWithBackoff() {
-  if (pairingCodeRequested || pairingRequestInProgress) return;
-  if (sock.authState.creds.registered) return;
-
-  // Respeita o intervalo mínimo entre tentativas
-  const now = Date.now();
-  const elapsed = now - lastPairingAttemptAt;
-  if (elapsed < PAIRING_MIN_INTERVAL_MS) {
-    const waitMs = PAIRING_MIN_INTERVAL_MS - elapsed;
-    logger.info(`⏳ Aguardando ${Math.ceil(waitMs / 1000)}s antes de solicitar o código (intervalo mínimo)...`);
-    await delay(waitMs);
+  if (!number || !/^\d{10,15}$/.test(number)) {
+    return telegram.send(chatId, '❌ Número inválido. Exemplo: /pair 5544999564227');
   }
 
-  if (pairingRetryCount >= PAIRING_MAX_RETRIES) {
-    logger.error(`❌ Número máximo de tentativas de pareamento (${PAIRING_MAX_RETRIES}) atingido. Aguarde o bloqueio expirar e reinicie o serviço manualmente.`);
-    return;
+  if (!sock) {
+    return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde alguns segundos e tente novamente.');
   }
 
-  pairingRequestInProgress = true;
-  lastPairingAttemptAt = Date.now();
+  if (sock.authState.creds.registered) {
+    return telegram.send(chatId, '✅ O bot já está pareado e conectado ao WhatsApp.');
+  }
+
+  if (pairingInProgress) {
+    return telegram.send(chatId, '⏳ Já existe um pareamento em andamento. Aguarde o código.');
+  }
+
+  pairingInProgress = true;
+
+  await telegram.send(chatId, `📲 Solicitando código de pareamento para ${number}...`);
 
   try {
-    logger.info(`📲 Solicitando código de pareamento ao WhatsApp (tentativa ${pairingRetryCount + 1}/${PAIRING_MAX_RETRIES})...`);
-    const code = await sock.requestPairingCode(config.PAIRING_NUMBER);
+    const code = await sock.requestPairingCode(number);
 
     if (!code) {
-      logger.error('❌ requestPairingCode retornou vazio.');
-      pairingRequestInProgress = false;
-      return;
+      pairingInProgress = false;
+      return telegram.send(chatId, '❌ O WhatsApp retornou um código vazio. Tente novamente.');
     }
 
-    pairingCodeRequested = true;
-    logger.info(`🔑 Código de pareamento: ${code}`);
-    logger.info('📱 No WhatsApp: Configurações → Dispositivos vinculados → Vincular com número de telefone');
-    logger.info('⏳ O código expira em poucos minutos. Não reinicie o serviço durante o pareamento.');
-  } catch (error) {
-    pairingRequestInProgress = false;
-    const msg = error.message || String(error);
-    const statusCode = error.output?.statusCode;
+    await telegram.send(
+      chatId,
+      `🔑 *Código de pareamento:*\n\`${code}\`\n\n` +
+        `📱 *Como usar:*\n` +
+        `1. Abra o WhatsApp no número ${number}\n` +
+        `2. Configurações → Dispositivos vinculados\n` +
+        `3. Vincular com número de telefone\n` +
+        `4. Digite o código acima\n\n` +
+        `⏳ O código expira em ~5 minutos.`
+    );
 
-    if (msg.includes('rate-overlimit') || statusCode === 429) {
-      pairingRetryCount++;
-      const backoffMs = PAIRING_BACKOFF_BASE_MS * Math.pow(2, pairingRetryCount - 1); // 1min, 2min, 4min...
-      logger.warn(`⏳ Rate limit atingido (tentativa ${pairingRetryCount}/${PAIRING_MAX_RETRIES}). Aguardando ${Math.ceil(backoffMs / 60000)} minuto(s) antes de tentar novamente...`);
-      await delay(backoffMs);
-      await requestPairingWithBackoff();
+    // Timer para liberar nova tentativa caso o código não seja usado
+    if (pairingTimeout) clearTimeout(pairingTimeout);
+    pairingTimeout = setTimeout(() => {
+      if (pairingInProgress) {
+        pairingInProgress = false;
+        telegram.sendOwner('⏳ O tempo para usar o código expirou. Use /pair para gerar um novo.');
+      }
+    }, 5 * 60 * 1000);
+  } catch (error) {
+    pairingInProgress = false;
+    const msg = error.message || String(error);
+    logger.error(`Erro no pareamento: ${msg}`);
+
+    if (msg.includes('rate-overlimit') || msg.includes('429')) {
+      const waitMin = 15 + Math.floor(Math.random() * 25);
+      await telegram.send(
+        chatId,
+        `⏳ *Rate limit atingido pelo WhatsApp*\n\n` +
+          `Muitas tentativas em pouco tempo. Aguarde cerca de *${waitMin} minutos* antes de tentar novamente.\n\n` +
+          `⚠️ Não reinicie o bot neste período — isso prolonga o bloqueio.`
+      );
+    } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
+      await telegram.send(
+        chatId,
+        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\n` +
+          `Verifique se o número está correto e tente novamente.`
+      );
     } else {
-      logger.error(`❌ Falha ao solicitar código de pareamento: ${msg}`);
-      if (error && error.stack) logger.error(error.stack);
+      await telegram.send(chatId, `❌ Erro: \`${msg}\``);
     }
   }
 }
+
+async function onStatusRequest() {
+  const lines = ['📊 *STATUS DO BOT ANTI-ROUBO*', ''];
+
+  if (!sock) {
+    lines.push('🔌 WhatsApp: ❌ Não inicializado');
+  } else if (sock.authState.creds.registered) {
+    lines.push('🔌 WhatsApp: ✅ Pareado');
+    if (sock.user?.id) lines.push(`👤 Conta: ${sock.user.id}`);
+  } else {
+    lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
+  }
+
+  lines.push(`📞 Número configurado: ${config.PAIRING_NUMBER}`);
+  lines.push(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
+  lines.push(`📋 Incidentes registrados: ${store.getIncidentCount()}`);
+
+  return lines.join('\n');
+}
+
+// ========== WHATSAPP ==========
 
 async function startSock() {
   try {
@@ -128,11 +136,6 @@ async function startSock() {
       printQRInTerminal: false,
       browser: ['Chrome', 'Chrome', '1.0.0'],
       syncFullHistory: false,
-      // *** CORREÇÃO: permite sync de histórico essencial (LID mappings) ***
-      shouldSyncHistoryMessage: ({ syncType }) => {
-        // Rejeita apenas FULL history, mas permite INITIAL_BOOTSTRAP, RECENT, ON_DEMAND
-        return syncType !== proto.HistorySync.HistorySyncType.FULL;
-      },
       markOnlineOnConnect: false,
     });
 
@@ -143,17 +146,23 @@ async function startSock() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr && !sock.authState.creds.registered) {
-        // Reseta contadores ao receber um novo QR (nova janela de pareamento)
-        pairingRetryCount = 0;
-        pairingCodeRequested = false;
-        await requestPairingWithBackoff();
+        logger.info('📱 QR recebido. Aguardando /pair via Telegram.');
+        await telegram.sendOwner(
+          '📱 *WhatsApp aguardando pareamento*\n\n' +
+            'Envie /pair para gerar o código de 8 dígitos.\n\n' +
+            `📞 Número configurado: ${config.PAIRING_NUMBER}`
+        );
       }
 
       if (connection === 'open') {
         logger.info('✅ Conectado ao WhatsApp');
         reconnectAttempts = 0;
-        pairingCodeRequested = false;
-        pairingRetryCount = 0;
+        pairingInProgress = false;
+        if (pairingTimeout) {
+          clearTimeout(pairingTimeout);
+          pairingTimeout = null;
+        }
+        await telegram.sendOwner('✅ *WhatsApp conectado com sucesso!*');
       }
 
       if (connection === 'close') {
@@ -165,13 +174,16 @@ async function startSock() {
         const isRestartRequired = statusCode === DisconnectReason.restartRequired;
 
         if (isLoggedOut) {
-          logger.error('🚫 Sessão encerrada (loggedOut). Remova a pasta de autenticação do disco e pareie novamente.');
+          logger.error('🚫 Sessão encerrada (loggedOut).');
+          await telegram.sendOwner(
+            '🚫 *Sessão encerrada (loggedOut)*\n\n' +
+              'Apague os arquivos de autenticação no servidor e use /pair para parear novamente.'
+          );
           return;
         }
 
         if (isRestartRequired) {
           logger.info('♻️ restartRequired recebido. Reconectando imediatamente...');
-          pairingCodeRequested = false;
           await startSock();
           return;
         }
@@ -183,7 +195,8 @@ async function startSock() {
           await delay(waitMs);
           await startSock();
         } else {
-          logger.error('❌ Número máximo de tentativas de reconexão atingido. Encerrando.');
+          logger.error('❌ Número máximo de tentativas de reconexão atingido.');
+          await telegram.sendOwner('❌ Máximo de tentativas de reconexão atingido. O bot parou.');
           process.exit(1);
         }
       }
@@ -212,30 +225,45 @@ async function startSock() {
           const participantAlt = msg.key.participantAlt;
           const senderNumber = resolveSenderNumber(participant, participantAlt);
 
+          // Comandos
           const commandResponse = handleCommand(text, participant, participantAlt, groupJid);
           if (commandResponse) {
             await sock.sendMessage(groupJid, { text: commandResponse }, { quoted: msg });
             continue;
           }
 
+          // Anti-link
           const linkResult = protection.analyzeMessageForLink(text);
           if (linkResult) {
             try {
               await sock.sendMessage(groupJid, {
-                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant },
+                delete: {
+                  remoteJid: groupJid,
+                  fromMe: false,
+                  id: msg.key.id,
+                  participant: msg.key.participant,
+                },
               });
             } catch (e) {
               logger.warn(`Não foi possível apagar mensagem suspeita: ${e.message}`);
             }
-            await sock.sendMessage(groupJid, { text: `⚠️ Link suspeito detectado (${linkResult.reason}). Mensagem removida.` });
+            await sock.sendMessage(groupJid, {
+              text: `⚠️ Link suspeito detectado (${linkResult.reason}). Mensagem removida.`,
+            });
             continue;
           }
 
+          // Anti-spam
           const spamDetected = protection.trackSpam(groupJid, senderNumber, text);
           if (spamDetected) {
             try {
               await sock.sendMessage(groupJid, {
-                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant },
+                delete: {
+                  remoteJid: groupJid,
+                  fromMe: false,
+                  id: msg.key.id,
+                  participant: msg.key.participant,
+                },
               });
             } catch (e) {
               logger.warn(`Não foi possível apagar mensagem de spam: ${e.message}`);
@@ -261,21 +289,33 @@ async function startSock() {
         }
 
         const authorJid = author || null;
-        const affected = (participants || []).map(p => (typeof p === 'string' ? p : p.id));
+        const affected = (participants || []).map((p) => (typeof p === 'string' ? p : p.id));
 
         if (action === 'remove') {
           const emergency = protection.trackRemoval(groupJid, affected.length);
-          store.addIncident('PARTICIPANT_REMOVE', { groupJid, author: authorJid, participants: affected, emergencyActivated: emergency });
-          if (emergency) await sock.sendMessage(groupJid, { text: '🚨 *MODO DE EMERGÊNCIA ATIVADO*: Remoções em massa detectadas. Verifique o grupo imediatamente.' });
+          store.addIncident('PARTICIPANT_REMOVE', {
+            groupJid,
+            author: authorJid,
+            participants: affected,
+            emergencyActivated: emergency,
+          });
+          if (emergency) {
+            await sock.sendMessage(groupJid, {
+              text: '🚨 *MODO DE EMERGÊNCIA ATIVADO*: Remoções em massa detectadas. Verifique o grupo imediatamente.',
+            });
+          }
         }
 
         if (action === 'promote' || action === 'demote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
-          if (authorJid && !(await isOwnerAuthor(authorJid))) {
-            const label = action === 'promote' ? 'promoção' : 'rebaixamento';
-            await sock.sendMessage(groupJid, {
-              text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
-            });
+          if (authorJid) {
+            const ownerCheck = resolveSenderNumber(authorJid, null) === config.OWNER_NUMBER;
+            if (!ownerCheck) {
+              const label = action === 'promote' ? 'promoção' : 'rebaixamento';
+              await sock.sendMessage(groupJid, {
+                text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
+              });
+            }
           }
         }
 
@@ -287,27 +327,51 @@ async function startSock() {
       }
     });
 
-    sock.ev.on('connection.update', ({ lastDisconnect }) => {
-      if (lastDisconnect?.error) logger.error(`Erro de conexão: ${lastDisconnect.error.message}`);
-    });
-
   } catch (error) {
     logger.error(`❌ Erro fatal ao iniciar socket: ${error.message || error}`);
     if (error && error.stack) logger.error(error.stack);
+    await telegram.sendOwner(`❌ Erro fatal ao iniciar: ${error.message}`);
     process.exit(1);
   }
 }
 
 // ========== INICIALIZAÇÃO ==========
+
 logger.info('🚀 Iniciando bot ANTI-ROUBO...');
 logger.info(`📞 Número de pareamento: ${config.PAIRING_NUMBER}`);
 logger.info(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
-logger.info(`📂 AUTH_DIR: ${config.AUTH_DIR}`);
-logger.info(`📂 DATA_DIR: ${config.DATA_DIR}`);
+
+// Telegram primeiro (para notificar sobre pareamento)
+const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_OWNER_ID, {
+  onPair: onPairRequest,
+  onStatus: onStatusRequest,
+});
+
+if (!telegramReady) {
+  logger.warn('⚠️ Telegram não configurado. Você não conseguirá parear via Telegram.');
+}
+
+telegram.sendOwner(
+  '🚀 *Bot ANTI-ROUBO iniciado*\n\n' +
+    `📞 Número: ${config.PAIRING_NUMBER}\n` +
+    '🔌 Conectando ao WhatsApp...'
+);
 
 startSock();
 
-process.on('SIGINT', () => { logger.info('🛑 Encerrando bot (SIGINT)...'); process.exit(0); });
-process.on('SIGTERM', () => { logger.info('🛑 Encerrando bot (SIGTERM)...'); process.exit(0); });
-process.on('unhandledRejection', (reason) => { logger.error(`unhandledRejection: ${reason}`); });
-process.on('uncaughtException', (error) => { logger.error(`uncaughtException: ${error.message}`); if (error.stack) logger.error(error.stack); });
+// Encerramento gracioso
+process.on('SIGINT', () => {
+  logger.info('🛑 Encerrando bot (SIGINT)...');
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  logger.info('🛑 Encerrando bot (SIGTERM)...');
+  process.exit(0);
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error(`unhandledRejection: ${reason}`);
+});
+process.on('uncaughtException', (error) => {
+  logger.error(`uncaughtException: ${error.message}`);
+  if (error.stack) logger.error(error.stack);
+});
