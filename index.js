@@ -78,20 +78,46 @@ async function tryAdd(groupJid, jid) {
 // ========== HANDLERS DO TELEGRAM ==========
 
 async function onPairRequest(chatId, numberArg) {
-  const number = (numberArg || config.PAIRING_NUMBER || '').replace(/\D/g, '');
-  if (!number || !/^\d{10,15}$/.test(number)) {
-    return telegram.send(chatId, '❌ Número inválido. Exemplo: /pair 5544999564227');
+  // Aceita qualquer número informado em /pair <número>
+  const raw = numberArg || config.PAIRING_NUMBER || '';
+  const number = raw.replace(/\D/g, '');
+
+  if (!number) {
+    return telegram.send(
+      chatId,
+      '❌ Informe o número que deseja parear.\n\nExemplo:\n`/pair 5544999564227`'
+    );
   }
-  if (!sock) return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde.');
-  if (sock.authState.creds.registered) return telegram.send(chatId, '✅ O bot já está pareado.');
-  if (pairingInProgress) return telegram.send(chatId, '⏳ Já existe um pareamento em andamento.');
+
+  if (!/^\d{10,15}$/.test(number)) {
+    return telegram.send(
+      chatId,
+      '❌ Número inválido. Use apenas dígitos com DDI + DDD.\nExemplo: `/pair 5544999564227`'
+    );
+  }
+
+  if (!sock) {
+    return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde alguns segundos e tente novamente.');
+  }
+
+  if (sock.authState.creds.registered) {
+    return telegram.send(chatId, '✅ O bot já está pareado e conectado ao WhatsApp.');
+  }
+
+  if (pairingInProgress) {
+    return telegram.send(chatId, '⏳ Já existe um pareamento em andamento. Aguarde o código.');
+  }
 
   pairingInProgress = true;
   await telegram.send(chatId, `📲 Solicitando código de pareamento para ${number}...`);
 
   try {
     const code = await sock.requestPairingCode(number);
-    if (!code) { pairingInProgress = false; return telegram.send(chatId, '❌ Código vazio.'); }
+
+    if (!code) {
+      pairingInProgress = false;
+      return telegram.send(chatId, '❌ O WhatsApp retornou um código vazio. Tente novamente.');
+    }
 
     await telegram.send(
       chatId,
@@ -108,19 +134,26 @@ async function onPairRequest(chatId, numberArg) {
     pairingTimeout = setTimeout(() => {
       if (pairingInProgress) {
         pairingInProgress = false;
-        telegram.sendOwner('⏳ Código expirou. Use /pair para gerar outro.');
+        telegram.sendOwner('⏳ Código expirou. Use /pair <número> para gerar outro.');
       }
     }, 5 * 60 * 1000);
   } catch (error) {
     pairingInProgress = false;
     const msg = error.message || String(error);
-    logger.error(`Erro no pareamento: ${msg}`);
+    logger.error(`Erro no pareamento para ${number}: ${msg}`);
 
     if (msg.includes('rate-overlimit') || msg.includes('429')) {
-      const waitMin = 15 + Math.floor(Math.random() * 25);
       await telegram.send(
         chatId,
-        `⏳ *Rate limit atingido pelo WhatsApp*\n\nAguarde cerca de *${waitMin} minutos* antes de tentar novamente.\n\n⚠️ Não reinicie o bot neste período.`
+        `⚠️ O WhatsApp retornou *rate-overlimit* para o número ${number}.\n\n` +
+          `Isso é um bloqueio temporário do próprio WhatsApp para esse número.\n` +
+          `Você pode tentar novamente mais tarde ou usar:\n` +
+          `\`/pair <outro_número>\``
+      );
+    } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
+      await telegram.send(
+        chatId,
+        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\nVerifique o número e tente novamente.`
       );
     } else {
       await telegram.send(chatId, `❌ Erro: \`${msg}\``);
@@ -133,11 +166,11 @@ async function onStatusRequest() {
   if (!sock) lines.push('🔌 WhatsApp: ❌ Não inicializado');
   else if (sock.authState.creds.registered) {
     lines.push('🔌 WhatsApp: ✅ Pareado');
-    if (sock.user?.id) lines.push(`👤 Conta: ${sock.user.id}`);
+    if (sock.user?.id) lines.push(`👤 Conta conectada: ${sock.user.id}`);
   } else lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
 
-  lines.push(`📞 Número configurado: ${config.PAIRING_NUMBER}`);
-  lines.push(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
+  lines.push(`📞 Número padrão (.env): ${config.PAIRING_NUMBER || 'não definido'}`);
+  lines.push(`👑 Número autorizado: ${config.OWNER_NUMBER || 'automático (conta pareada)'}`);
   lines.push(`👥 Grupos protegidos: ${store.getGuardedGroups().length}`);
   lines.push(`📋 Incidentes: ${store.getIncidentCount()}`);
   lines.push(`🚨 Emergência: ${protection.isEmergencyMode() ? `ATIVO (${protection.getEmergencyReason()})` : 'Inativo'}`);
@@ -169,10 +202,10 @@ async function startSock() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr && !sock.authState.creds.registered) {
-        logger.info('📱 QR recebido. Aguardando /pair via Telegram.');
+        logger.info('📱 QR recebido. Aguardando /pair <número> via Telegram.');
         await telegram.sendOwner(
-          '📱 *WhatsApp aguardando pareamento*\n\nEnvie /pair para gerar o código de 8 dígitos.\n\n' +
-            `📞 Número configurado: ${config.PAIRING_NUMBER}`
+          '📱 *WhatsApp aguardando pareamento*\n\n' +
+            'Envie `/pair 5544999564227` (ou qualquer outro número com DDI+DDD) para gerar o código de 8 dígitos.'
         );
       }
 
@@ -196,7 +229,7 @@ async function startSock() {
 
         if (isLoggedOut) {
           logger.error('🚫 Sessão encerrada (loggedOut).');
-          await telegram.sendOwner('🚫 *Sessão encerrada (loggedOut)*\n\nApague os arquivos de autenticação e use /pair.');
+          await telegram.sendOwner('🚫 *Sessão encerrada (loggedOut)*\n\nApague os arquivos de autenticação e use `/pair <número>`.');
           return;
         }
         if (isRestartRequired) {
@@ -254,7 +287,6 @@ async function startSock() {
           if (isOwnerMsg) continue;
           if (!store.isGroupGuarded(groupJid)) continue;
 
-          // ANTI-LINK
           const linkResult = protection.analyzeMessageForLink(text);
           if (linkResult) {
             try {
@@ -266,7 +298,6 @@ async function startSock() {
             continue;
           }
 
-          // ANTI-SPAM
           const spamDetected = protection.trackSpam(groupJid, senderNumber, text);
           if (spamDetected) {
             try {
@@ -296,10 +327,8 @@ async function startSock() {
         const authorJid = author || null;
         const affected = (participants || []).map(p => (typeof p === 'string' ? p : p.id));
 
-        // Verifica se o autor é o dono
         const authorIsOwner = authorJid ? await isOwnerAsync(authorJid, null, sock) : false;
 
-        // Verifica se o dono está entre os afetados
         let ownerAffected = false;
         for (const p of affected) {
           if (await isOwnerAsync(p, null, sock)) { ownerAffected = true; break; }
@@ -307,14 +336,12 @@ async function startSock() {
 
         const botIsAdmin = await isBotAdmin(groupJid);
 
-        // ===== REMOÇÃO =====
         if (action === 'remove') {
           const emergency = protection.trackRemoval(groupJid, affected.length);
           store.addIncident('PARTICIPANT_REMOVE', {
             groupJid, author: authorJid, participants: affected, emergencyActivated: emergency,
           });
 
-          // Proteção do dono removido por não-dono
           if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner) {
             protection.setEmergency('owner_removed');
             store.addIncident('OWNER_PROTECTED', { groupJid, action: 'remove', author: authorJid });
@@ -336,7 +363,6 @@ async function startSock() {
           }
         }
 
-        // ===== PROMOÇÃO =====
         if (action === 'promote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
           if (authorJid && !authorIsOwner) {
@@ -346,11 +372,9 @@ async function startSock() {
           }
         }
 
-        // ===== REBAIXAMENTO =====
         if (action === 'demote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
 
-          // Caso 1: o dono foi rebaixado por não-dono
           if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner) {
             protection.setEmergency('owner_demoted');
             store.addIncident('OWNER_PROTECTED', { groupJid, action: 'demote', author: authorJid });
@@ -367,7 +391,6 @@ async function startSock() {
             return;
           }
 
-          // Caso 2: rebaixamento em massa por não-dono (roubo de administração)
           if (authorJid && !authorIsOwner) {
             const result = protection.trackAdminDemotion(groupJid, authorJid, affected);
 
@@ -376,7 +399,6 @@ async function startSock() {
               logger.warn(`🚨 Abuso administrativo detectado: ${result.author} rebaixou ${result.count} em ${config.ADMIN_ABUSE_WINDOW_MS / 1000}s`);
 
               if (botIsAdmin) {
-                // Rebaixa o infrator e re-promove quem foi rebaixado
                 await tryDemote(groupJid, result.author);
                 await tryPromote(groupJid, result.targets);
               }
@@ -399,7 +421,6 @@ async function startSock() {
 
               protection.clearAdminTracker(groupJid);
             } else {
-              // Ainda não atingiu o limite: apenas alerta
               await sock.sendMessage(groupJid, {
                 text: `⚠️ *Alerta*: rebaixamento de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
               });
@@ -407,7 +428,6 @@ async function startSock() {
           }
         }
 
-        // ===== ADIÇÃO =====
         if (action === 'add') {
           store.addIncident('PARTICIPANT_ADD', { groupJid, author: authorJid, participants: affected });
         }
@@ -428,8 +448,8 @@ async function startSock() {
 // ========== INICIALIZAÇÃO ==========
 
 logger.info('🚀 Iniciando bot ANTI-ROUBO...');
-logger.info(`📞 Número de pareamento: ${config.PAIRING_NUMBER}`);
-logger.info(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
+logger.info(`📞 Número padrão: ${config.PAIRING_NUMBER || 'não definido (use /pair <número>)'}`);
+logger.info(`👑 Número autorizado: ${config.OWNER_NUMBER || 'automático (conta pareada)'}`);
 logger.info(`👥 Grupos vinculados: ${store.getGuardedGroups().length}`);
 
 const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_OWNER_ID, {
@@ -441,9 +461,8 @@ if (!telegramReady) logger.warn('⚠️ Telegram não configurado.');
 
 telegram.sendOwner(
   '🚀 *Bot ANTI-ROUBO iniciado*\n\n' +
-    `📞 Número: ${config.PAIRING_NUMBER}\n` +
-    `👥 Grupos protegidos: ${store.getGuardedGroups().length}\n` +
-    '🔌 Conectando ao WhatsApp...'
+    '🔌 Conectando ao WhatsApp...\n' +
+    'Use `/pair <número>` para parear qualquer número.'
 );
 
 startSock();
