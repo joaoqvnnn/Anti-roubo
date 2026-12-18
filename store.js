@@ -4,6 +4,7 @@ const config = require('./config');
 
 const DATA_FILE = path.join(config.DATA_DIR, 'incidents.json');
 const SNAPSHOT_FILE = path.join(config.DATA_DIR, 'snapshots.json');
+const GUARDED_FILE = path.join(config.DATA_DIR, 'guarded.json');
 
 function ensureDir() {
   if (!fs.existsSync(config.DATA_DIR)) {
@@ -26,7 +27,7 @@ function saveJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }
 
-// Incidentes (histórico)
+// ===== Incidentes =====
 let incidents = loadJson(DATA_FILE, []);
 
 function addIncident(type, details) {
@@ -37,20 +38,15 @@ function addIncident(type, details) {
     ...details,
   };
   incidents.push(incident);
-  if (incidents.length > 500) incidents = incidents.slice(-500); // limita histórico
+  if (incidents.length > 500) incidents = incidents.slice(-500);
   saveJson(DATA_FILE, incidents);
   return incident;
 }
 
-function getIncidents() {
-  return incidents;
-}
+function getIncidents() { return incidents; }
+function getIncidentCount() { return incidents.length; }
 
-function getIncidentCount() {
-  return incidents.length;
-}
-
-// Snapshots de participantes
+// ===== Snapshots =====
 let snapshots = loadJson(SNAPSHOT_FILE, {});
 
 function saveSnapshot(groupJid, participants) {
@@ -65,14 +61,34 @@ function saveSnapshot(groupJid, participants) {
   saveJson(SNAPSHOT_FILE, snapshots);
 }
 
-function getSnapshot(groupJid) {
-  return snapshots[groupJid] || null;
+function getSnapshot(groupJid) { return snapshots[groupJid] || null; }
+
+// ===== Grupos protegidos (vinculados via /guard) =====
+let guarded = loadJson(GUARDED_FILE, { groups: [], lastBound: null });
+
+function bindGroup(groupJid) {
+  if (!guarded.groups.includes(groupJid)) guarded.groups.push(groupJid);
+  guarded.lastBound = groupJid;
+  saveJson(GUARDED_FILE, guarded);
 }
 
+function unbindGroup(groupJid) {
+  guarded.groups = guarded.groups.filter(g => g !== groupJid);
+  if (guarded.lastBound === groupJid) {
+    guarded.lastBound = guarded.groups[guarded.groups.length - 1] || null;
+  }
+  saveJson(GUARDED_FILE, guarded);
+}
+
+function isGroupGuarded(groupJid) {
+  return guarded.groups.includes(groupJid);
+}
+
+function getGuardedGroups() { return guarded.groups; }
+function getBoundGroup() { return guarded.lastBound; }
+
 module.exports = {
-  addIncident,
-  getIncidents,
-  getIncidentCount,
-  saveSnapshot,
-  getSnapshot,
+  addIncident, getIncidents, getIncidentCount,
+  saveSnapshot, getSnapshot,
+  bindGroup, unbindGroup, isGroupGuarded, getGuardedGroups, getBoundGroup,
 };
