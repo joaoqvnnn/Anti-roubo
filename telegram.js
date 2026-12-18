@@ -2,7 +2,6 @@ const TelegramBot = require('node-telegram-bot-api');
 const pino = require('pino');
 
 const logger = pino({ level: 'info' });
-
 let bot = null;
 let ownerId = 0;
 
@@ -11,39 +10,29 @@ function setup(token, owner, handlers) {
     logger.warn('⚠️ Telegram não configurado. Defina TELEGRAM_BOT_TOKEN e TELEGRAM_OWNER_ID.');
     return null;
   }
-
   ownerId = owner;
   bot = new TelegramBot(token, { polling: true });
 
-  bot.on('polling_error', (err) => {
-    logger.error(`Erro no polling do Telegram: ${err.message}`);
-  });
+  bot.on('polling_error', err => logger.error(`Erro no polling do Telegram: ${err.message}`));
 
-  bot.onText(/\/start/, (msg) => {
+  bot.onText(/\/start/, msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
-    send(
-      msg.chat.id,
+    send(msg.chat.id,
       '🤖 *Bot ANTI-ROUBO*\n\n' +
-        'Comandos:\n' +
-        '• /pair 5544999564227 — gerar código para QUALQUER número\n' +
-        '• /pair — usar o número padrão configurado (se existir)\n' +
-        '• /status — estado atual da conexão\n' +
-        '• /help — instruções completas'
+      '• /pair 5544999564227 — parear qualquer número\n' +
+      '• /status — estado da conexão e proteções\n' +
+      '• /help — instruções'
     );
   });
 
-  bot.onText(/\/help/, (msg) => {
+  bot.onText(/\/help/, msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
-    send(
-      msg.chat.id,
+    send(msg.chat.id,
       '📖 *Ajuda*\n\n' +
-        '*1. Pareamento*\n' +
-        'Envie `/pair 5544999564227` (ou qualquer outro número com DDI+DDD).\n' +
-        'O código de 8 dígitos será enviado aqui.\n\n' +
-        'No WhatsApp do número escolhido:\n' +
-        'Configurações → Dispositivos vinculados → Vincular com número de telefone → digite o código.\n\n' +
-        '*2. Rate limit*\n' +
-        'Se o WhatsApp retornar `rate-overlimit`, aquele número ficou temporariamente bloqueado pelo próprio WhatsApp. Tente novamente depois ou use `/pair <outro_numero>`.'
+      '1. Envie `/pair <número com DDI+DDD>`.\n' +
+      '2. Digite o código de 8 dígitos no WhatsApp do número escolhido em Dispositivos vinculados.\n' +
+      '3. No grupo, envie `/guard GUARD1` para vincular.\n' +
+      '4. Promova o bot a administrador para permitir exclusão de mensagens e contenção.'
     );
   });
 
@@ -52,25 +41,21 @@ function setup(token, owner, handlers) {
     await handlers.onPair(msg.chat.id, match[1]);
   });
 
-  bot.onText(/\/status/, async (msg) => {
+  bot.onText(/\/status/, async msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
-    const status = await handlers.onStatus();
-    send(msg.chat.id, status);
+    send(msg.chat.id, await handlers.onStatus());
   });
 
   logger.info('✅ Telegram Bot configurado (polling ativo)');
   return bot;
 }
 
-function isOwner(msg) {
-  return msg.from && msg.from.id === ownerId;
-}
+function isOwner(msg) { return msg.from && msg.from.id === ownerId; }
 
 function send(chatId, text, options = {}) {
   if (!bot) return Promise.resolve();
-  return bot
-    .sendMessage(chatId, text, { parse_mode: 'Markdown', ...options })
-    .catch((err) => logger.warn(`Falha ao enviar mensagem no Telegram: ${err.message}`));
+  return bot.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options })
+    .catch(err => logger.warn(`Falha ao enviar no Telegram: ${err.message}`));
 }
 
 function sendOwner(text, options = {}) {
