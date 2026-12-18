@@ -16,10 +16,7 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
 
   const { fromMe = false, sock = null } = opts;
 
-  // Como o número do bot é o mesmo do proprietário, fromMe=true significa
-  // que a mensagem partiu da própria conta autorizada.
   const authorized = fromMe ? true : await isOwnerAsync(senderJid, senderAltJid, sock);
-
   if (!authorized) {
     return '⛔ Você não tem autorização para executar comandos.';
   }
@@ -29,15 +26,62 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
   }
 
   switch (command) {
-    case '/guard':
-      if (!groupJid) {
+    case '/guard': {
+      if (!groupJid || !groupJid.endsWith('@g.us')) {
         return '⚠️ Este comando deve ser executado dentro de um grupo.';
       }
-      store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid || 'owner' });
-      return `✅ Proteção ativada para o grupo ${groupJid}.`;
+
+      const wasGuarded = store.isGroupGuarded(groupJid);
+      store.bindGroup(groupJid);
+      store.addIncident('GUARD_ACTIVATED', {
+        groupJid,
+        activatedBy: senderJid || 'owner',
+        wasAlreadyGuarded: wasGuarded,
+      });
+
+      // Verifica se o bot é admin (necessário para apagar mensagens)
+      let adminWarning = '';
+      try {
+        const meta = await sock.groupMetadata(groupJid);
+        const botId = sock.user?.id || '';
+        const botNumber = botId.split(':')[0].split('@')[0];
+        const botParticipant = meta.participants.find(p => {
+          const pid = (p.id || '').split(':')[0].split('@')[0];
+          return pid === botNumber;
+        });
+        const isAdmin = botParticipant &&
+          (botParticipant.admin === 'admin' || botParticipant.admin === 'superadmin');
+
+        if (!isAdmin) {
+          adminWarning = '\n\n⚠️ *Atenção*: o bot *não é administrador* deste grupo. Ele vai detectar links, spam e ações suspeitas, mas *não conseguirá apagar mensagens* até ser promovido a admin.';
+        }
+      } catch (e) {
+        adminWarning = `\n\n⚠️ Não foi possível verificar se o bot é admin: ${e.message}`;
+      }
+
+      if (wasGuarded) {
+        return (
+          `✅ Proteção já estava ativa neste grupo.\n` +
+          `🔗 Grupo: ${groupJid}\n\n` +
+          `Módulos ativos: Anti-Nuke, Anti-Link, Anti-Spam, Proteção Admin.` +
+          adminWarning
+        );
+      }
+
+      return (
+        `✅ *Proteção ativada!*\n` +
+        `🔗 Grupo vinculado: ${groupJid}\n\n` +
+        `*Módulos ativos:*\n` +
+        `• 🛡️ Anti-Nuke (remoções em massa)\n` +
+        `• 🔗 Anti-Link (links suspeitos)\n` +
+        `• 💬 Anti-Spam (flood/repetição)\n` +
+        `• 👑 Proteção Admin (promoções/rebaixamentos)\n` +
+        adminWarning
+      );
+    }
 
     case '/status':
-      return generateStatusResponse();
+      return generateStatusResponse(groupJid);
 
     case '/config':
       return generateConfigResponse();
@@ -47,17 +91,25 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
   }
 }
 
-function generateStatusResponse() {
+function generateStatusResponse(groupJid) {
   const emergency = protection.isEmergencyMode() ? '🔴 ATIVO' : '🟢 Inativo';
   const incidentCount = store.getIncidentCount();
+  const boundGroup = store.getBoundGroup();
+  const guardedGroups = store.getGuardedGroups();
+  const currentGuarded = groupJid ? store.isGroupGuarded(groupJid) : false;
+  const on = currentGuarded ? '🟢 Ativo' : '⚪ Inativo (use /guard)';
 
   return [
     '📊 *STATUS DO BOT ANTI-ROUBO*',
-    `🔒 Proteção: ${emergency === '🟢 Inativo' ? '🟢 Ativa' : '🔴 Emergência'}`,
+    '',
     `🚨 Modo de emergência: ${emergency}`,
-    '🔗 Anti-link: 🟢 Ativo',
-    '💬 Anti-spam: 🟢 Ativo',
-    '👥 Grupo vinculado: (último grupo com /guard)',
+    `🔗 Anti-link: ${on}`,
+    `💬 Anti-spam: ${on}`,
+    `🛡️ Anti-nuke: ${on}`,
+    `👑 Proteção admin: ${on}`,
+    '',
+    `👥 Grupos protegidos: ${guardedGroups.length}`,
+    `📌 Último grupo vinculado: ${boundGroup || 'nenhum'}`,
     `📋 Total de incidentes: ${incidentCount}`,
   ].join('\n');
 }
