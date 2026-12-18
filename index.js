@@ -77,7 +77,10 @@ function logIncident(type, details = {}) {
 }
 
 function jidToNumber(jid = '') {
-  return String(jid).split('@')[0].split(':')[0].replace(/\D/g, '');
+  return String(jid)
+    .split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
 }
 
 function isOwner(jid) {
@@ -96,6 +99,16 @@ function isGroup(jid) {
 function getParticipantId(participant) {
   if (typeof participant === 'string') return participant;
   return participant?.id || participant?.jid || '';
+}
+
+function getSender(message) {
+  return (
+    message.key?.participant ||
+    message.key?.participantAlt ||
+    message.participant ||
+    message.key?.remoteJid ||
+    ''
+  );
 }
 
 function unwrapMessage(message) {
@@ -166,18 +179,15 @@ function domainMatches(host, domain) {
 
 function inspectLinks(text) {
   const links = extractLinks(text);
-  const allowed = state.allowedLinks || [];
-  const blocked = state.blockedLinks || [];
-
   const suspicious = [];
   const explicitlyBlocked = [];
 
   for (const link of links) {
     const host = cleanHost(link);
 
-    if (blocked.some(domain => domainMatches(host, domain))) {
+    if (state.blockedLinks.some(domain => domainMatches(host, domain))) {
       explicitlyBlocked.push(link);
-    } else if (!allowed.some(domain => domainMatches(host, domain))) {
+    } else if (!state.allowedLinks.some(domain => domainMatches(host, domain))) {
       suspicious.push(link);
     }
   }
@@ -223,6 +233,10 @@ async function handleCommand(groupId, sender, text) {
   if (!['/guard', '/status', '/config'].includes(command)) {
     return false;
   }
+
+  console.log('Comando recebido:', command);
+  console.log('Identificador do remetente:', sender);
+  console.log('Número identificado:', jidToNumber(sender));
 
   if (!isOwner(sender)) {
     await sendText(groupId, '⛔ Você não tem autorização para executar comandos.');
@@ -327,10 +341,8 @@ async function handleParticipantUpdate(update) {
       });
 
       await ownerAlert(
-        `🚨 POSSÍVEL NUKAR\n` +
-        `Responsável informado: ${actorNumber || 'não identificado'}\n` +
-        `Remoções observadas em ${state.nukeWindowSeconds}s: ${history.length}.\n` +
-        `Modo de emergência ativado.`
+        `🚨 POSSÍVEL NUKAR\nResponsável informado: ${actorNumber || 'não identificado'}\n` +
+        `Remoções em ${state.nukeWindowSeconds}s: ${history.length}.\nModo de emergência ativado.`
       );
     }
   }
@@ -346,9 +358,7 @@ async function handleParticipantUpdate(update) {
         });
 
         await ownerAlert(
-          `⚠️ Promoção detectada.\n` +
-          `Quem promoveu: ${actorNumber || 'não identificado'}.\n` +
-          `Novo administrador: ${jidToNumber(promoted)}.`
+          `⚠️ Promoção detectada.\nQuem promoveu: ${actorNumber || 'não identificado'}.\nNovo administrador: ${jidToNumber(promoted)}.`
         );
       }
     }
@@ -364,9 +374,7 @@ async function handleParticipantUpdate(update) {
         });
 
         await ownerAlert(
-          `🚨 Alteração de cargo do proprietário detectada.\n` +
-          `Autor informado: ${actorNumber || 'não identificado'}.\n` +
-          `O bot não garante a reversão.`
+          `🚨 Alteração de cargo do proprietário detectada.\nAutor informado: ${actorNumber || 'não identificado'}.`
         );
       }
     }
@@ -387,18 +395,19 @@ async function handleParticipantUpdate(update) {
 async function handleIncomingMessage(message) {
   const groupId = message.key?.remoteJid;
 
-  if (
-    !isGroup(groupId) ||
-    groupId !== state.groupId ||
-    message.key?.fromMe
-  ) return;
+  if (!isGroup(groupId) || message.key?.fromMe) return;
 
-  const sender = message.key?.participant || message.participant || '';
+  const sender = getSender(message);
   const text = getMessageText(message.message);
 
   if (!text) return;
 
+  console.log('Mensagem recebida no grupo:', groupId);
+
+  // O comando é analisado antes da verificação do grupo vinculado.
   if (await handleCommand(groupId, sender, text)) return;
+
+  if (groupId !== state.groupId) return;
   if (!state.enabled || isTrusted(sender)) return;
 
   const now = Date.now();
@@ -419,11 +428,7 @@ async function handleIncomingMessage(message) {
       sender: jidToNumber(sender)
     });
 
-    await sendText(
-      groupId,
-      `⚠️ Repetição de mensagens detectada de ${jidToNumber(sender)}.`
-    );
-
+    await sendText(groupId, '⚠️ Repetição de mensagens detectada.');
     return;
   }
 
@@ -442,8 +447,7 @@ async function handleIncomingMessage(message) {
     });
 
     await ownerAlert(
-      `🔗 Link suspeito detectado de ${jidToNumber(sender)}.\n` +
-      `O bot tentou apagar a mensagem.`
+      `🔗 Link suspeito detectado de ${jidToNumber(sender)}.\nO bot tentou apagar a mensagem.`
     );
   }
 }
@@ -492,11 +496,7 @@ async function start() {
         try {
           const code = await currentSock.requestPairingCode(PAIRING_NUMBER);
 
-          console.log('====================================');
-          console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP');
-          console.log(code);
-          console.log('====================================');
-          console.log('Use o código no WhatsApp da conta colombiana.');
+          console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP:', code);
         } catch (error) {
           pairingRequested = false;
           console.error('Erro ao gerar código:', error.message);
@@ -508,7 +508,6 @@ async function start() {
       if (connection === 'open') {
         console.log('WhatsApp conectado com sucesso.');
         console.log('ANTI-ROUBO iniciado.');
-        pairingRequested = false;
       }
 
       if (connection === 'close') {
@@ -522,13 +521,7 @@ async function start() {
           return;
         }
 
-        if (code === DisconnectReason.restartRequired) {
-          console.log('Reinício solicitado pelo WhatsApp após pareamento.');
-        }
-
-        if (sock === currentSock) {
-          sock = null;
-        }
+        if (sock === currentSock) sock = null;
 
         starting = false;
         scheduleRestart();
@@ -546,7 +539,7 @@ async function start() {
         try {
           await handleIncomingMessage(message);
         } catch (error) {
-          console.error('Erro ao processar mensagem:', error.message);
+          console.error('Erro ao processar mensagem:', error);
         }
       }
     });
