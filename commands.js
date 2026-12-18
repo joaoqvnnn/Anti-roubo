@@ -1,43 +1,39 @@
 const config = require('./config');
 const store = require('./store');
 const protection = require('./protection');
-const { isOwner } = require('./utils');
+const { isOwnerAsync } = require('./utils');
 
-/**
- * Processa um comando recebido.
- * Retorna a resposta (string) ou null se não for um comando reconhecido.
- */
-function handleCommand(text, senderJid, senderAltJid, groupJid) {
+async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {}) {
   const clean = (text || '').trim();
   if (!clean.startsWith('/')) return null;
 
-  // Extrai comando e código
   const parts = clean.split(/\s+/);
   const command = parts[0].toLowerCase();
   const code = parts[1] || '';
 
-  // Comandos válidos
   const validCommands = ['/guard', '/status', '/config'];
   if (!validCommands.includes(command)) return null;
 
-  // Verifica autorização
-  if (!isOwner(senderJid, senderAltJid)) {
+  const { fromMe = false, sock = null } = opts;
+
+  // Como o número do bot é o mesmo do proprietário, fromMe=true significa
+  // que a mensagem partiu da própria conta autorizada.
+  const authorized = fromMe ? true : await isOwnerAsync(senderJid, senderAltJid, sock);
+
+  if (!authorized) {
     return '⛔ Você não tem autorização para executar comandos.';
   }
 
-  // Verifica código GUARD
   if (code !== config.GUARD_CODE) {
     return '❌ Código inválido.';
   }
 
-  // Processa comando
   switch (command) {
     case '/guard':
       if (!groupJid) {
         return '⚠️ Este comando deve ser executado dentro de um grupo.';
       }
-      // Vincula o grupo e ativa proteção (simulado via incidente)
-      store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid });
+      store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid || 'owner' });
       return `✅ Proteção ativada para o grupo ${groupJid}.`;
 
     case '/status':
