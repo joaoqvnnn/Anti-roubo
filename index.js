@@ -27,30 +27,24 @@ let pairingTimeout = null;
 
 async function onPairRequest(chatId, numberArg) {
   const number = (numberArg || config.PAIRING_NUMBER || '').replace(/\D/g, '');
-
   if (!number || !/^\d{10,15}$/.test(number)) {
     return telegram.send(chatId, '❌ Número inválido. Exemplo: /pair 5544999564227');
   }
-
   if (!sock) {
     return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde alguns segundos e tente novamente.');
   }
-
   if (sock.authState.creds.registered) {
     return telegram.send(chatId, '✅ O bot já está pareado e conectado ao WhatsApp.');
   }
-
   if (pairingInProgress) {
     return telegram.send(chatId, '⏳ Já existe um pareamento em andamento. Aguarde o código.');
   }
 
   pairingInProgress = true;
-
   await telegram.send(chatId, `📲 Solicitando código de pareamento para ${number}...`);
 
   try {
     const code = await sock.requestPairingCode(number);
-
     if (!code) {
       pairingInProgress = false;
       return telegram.send(chatId, '❌ O WhatsApp retornou um código vazio. Tente novamente.');
@@ -88,10 +82,7 @@ async function onPairRequest(chatId, numberArg) {
           `⚠️ Não reinicie o bot neste período — isso prolonga o bloqueio.`
       );
     } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
-      await telegram.send(
-        chatId,
-        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\nVerifique se o número está correto e tente novamente.`
-      );
+      await telegram.send(chatId, `❌ Número rejeitado pelo WhatsApp: \`${msg}\``);
     } else {
       await telegram.send(chatId, `❌ Erro: \`${msg}\``);
     }
@@ -100,7 +91,6 @@ async function onPairRequest(chatId, numberArg) {
 
 async function onStatusRequest() {
   const lines = ['📊 *STATUS DO BOT ANTI-ROUBO*', ''];
-
   if (!sock) {
     lines.push('🔌 WhatsApp: ❌ Não inicializado');
   } else if (sock.authState.creds.registered) {
@@ -109,11 +99,10 @@ async function onStatusRequest() {
   } else {
     lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
   }
-
   lines.push(`📞 Número configurado: ${config.PAIRING_NUMBER}`);
   lines.push(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
-  lines.push(`📋 Incidentes registrados: ${store.getIncidentCount()}`);
-
+  lines.push(`👥 Grupos protegidos: ${store.getGuardedGroups().length}`);
+  lines.push(`📋 Incidentes: ${store.getIncidentCount()}`);
   return lines.join('\n');
 }
 
@@ -138,7 +127,6 @@ async function startSock() {
 
     sock.ev.on('creds.update', saveCreds);
 
-    // ========== CONEXÃO ==========
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
@@ -157,10 +145,7 @@ async function startSock() {
         logger.info(`🆔 sock.user.lid: ${sock.user?.lid || 'n/d'}`);
         reconnectAttempts = 0;
         pairingInProgress = false;
-        if (pairingTimeout) {
-          clearTimeout(pairingTimeout);
-          pairingTimeout = null;
-        }
+        if (pairingTimeout) { clearTimeout(pairingTimeout); pairingTimeout = null; }
         await telegram.sendOwner('✅ *WhatsApp conectado com sucesso!*');
       }
 
@@ -174,19 +159,14 @@ async function startSock() {
 
         if (isLoggedOut) {
           logger.error('🚫 Sessão encerrada (loggedOut).');
-          await telegram.sendOwner(
-            '🚫 *Sessão encerrada (loggedOut)*\n\n' +
-              'Apague os arquivos de autenticação no servidor e use /pair para parear novamente.'
-          );
+          await telegram.sendOwner('🚫 *Sessão encerrada (loggedOut)*\n\nApague os arquivos de autenticação e use /pair.');
           return;
         }
-
         if (isRestartRequired) {
           logger.info('♻️ restartRequired recebido. Reconectando imediatamente...');
           await startSock();
           return;
         }
-
         if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           reconnectAttempts++;
           const waitMs = Math.min(5000 * reconnectAttempts, 30000);
@@ -226,10 +206,9 @@ async function startSock() {
           const participantAlt = msg.key.participantAlt || (fromMe ? sock.user?.lid : undefined);
           const senderNumber = resolveSenderNumber(participant, participantAlt);
 
-          // Verifica se é o proprietário (inclui fromMe e resolução de LID)
           const isOwnerMsg = fromMe || (await isOwnerAsync(participant, participantAlt, sock));
 
-          // ===== COMANDOS =====
+          // Comandos sempre funcionam (o próprio /guard ativa o grupo)
           const commandResponse = await handleCommand(text, participant, participantAlt, groupJid, {
             fromMe,
             sock,
@@ -239,8 +218,11 @@ async function startSock() {
             continue;
           }
 
-          // Não aplica proteção contra mensagens do proprietário/bot
+          // Mensagens do proprietário/bot não passam pela proteção
           if (isOwnerMsg) continue;
+
+          // *** Só aplica proteção em grupos vinculados via /guard ***
+          if (!store.isGroupGuarded(groupJid)) continue;
 
           // ===== ANTI-LINK =====
           const linkResult = protection.analyzeMessageForLink(text);
@@ -291,6 +273,9 @@ async function startSock() {
       try {
         const { id: groupJid, action, author, participants } = update;
 
+        // *** Só monitora grupos vinculados via /guard ***
+        if (!store.isGroupGuarded(groupJid)) return;
+
         try {
           const metadata = await sock.groupMetadata(groupJid);
           store.saveSnapshot(groupJid, metadata.participants);
@@ -304,10 +289,7 @@ async function startSock() {
         if (action === 'remove') {
           const emergency = protection.trackRemoval(groupJid, affected.length);
           store.addIncident('PARTICIPANT_REMOVE', {
-            groupJid,
-            author: authorJid,
-            participants: affected,
-            emergencyActivated: emergency,
+            groupJid, author: authorJid, participants: affected, emergencyActivated: emergency,
           });
           if (emergency) {
             await sock.sendMessage(groupJid, {
@@ -318,10 +300,7 @@ async function startSock() {
 
         if (action === 'promote' || action === 'demote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
-
-          // Reconhece o proprietário mesmo quando o autor vem como LID
           const ownerAction = authorJid ? await isOwnerAsync(authorJid, null, sock) : false;
-
           if (authorJid && !ownerAction) {
             const label = action === 'promote' ? 'promoção' : 'rebaixamento';
             await sock.sendMessage(groupJid, {
@@ -351,6 +330,7 @@ async function startSock() {
 logger.info('🚀 Iniciando bot ANTI-ROUBO...');
 logger.info(`📞 Número de pareamento: ${config.PAIRING_NUMBER}`);
 logger.info(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
+logger.info(`👥 Grupos vinculados: ${store.getGuardedGroups().length}`);
 
 const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_OWNER_ID, {
   onPair: onPairRequest,
@@ -358,29 +338,19 @@ const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_
 });
 
 if (!telegramReady) {
-  logger.warn('⚠️ Telegram não configurado. Você não conseguirá parear via Telegram.');
+  logger.warn('⚠️ Telegram não configurado.');
 }
 
 telegram.sendOwner(
   '🚀 *Bot ANTI-ROUBO iniciado*\n\n' +
     `📞 Número: ${config.PAIRING_NUMBER}\n` +
+    `👥 Grupos protegidos: ${store.getGuardedGroups().length}\n` +
     '🔌 Conectando ao WhatsApp...'
 );
 
 startSock();
 
-process.on('SIGINT', () => {
-  logger.info('🛑 Encerrando bot (SIGINT)...');
-  process.exit(0);
-});
-process.on('SIGTERM', () => {
-  logger.info('🛑 Encerrando bot (SIGTERM)...');
-  process.exit(0);
-});
-process.on('unhandledRejection', (reason) => {
-  logger.error(`unhandledRejection: ${reason}`);
-});
-process.on('uncaughtException', (error) => {
-  logger.error(`uncaughtException: ${error.message}`);
-  if (error.stack) logger.error(error.stack);
-});
+process.on('SIGINT', () => { logger.info('🛑 SIGINT'); process.exit(0); });
+process.on('SIGTERM', () => { logger.info('🛑 SIGTERM'); process.exit(0); });
+process.on('unhandledRejection', (reason) => { logger.error(`unhandledRejection: ${reason}`); });
+process.on('uncaughtException', (error) => { logger.error(`uncaughtException: ${error.message}`); if (error.stack) logger.error(error.stack); });
