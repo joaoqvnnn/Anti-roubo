@@ -12,23 +12,60 @@ const { createAuthState } = require('./auth');
 const { handleCommand } = require('./commands');
 const protection = require('./protection');
 const store = require('./store');
-const { resolveSenderNumber, isOwner } = require('./utils');
+const { resolveSenderNumber } = require('./utils');
 
 const logger = pino({ level: 'info' });
 
 let sock = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 5;
-let pairingCodeRequested = false; // evita solicitações duplicadas do código
+let pairingCodeRequested = false;
 
 /**
- * Solicita o código de pareamento uma única vez.
- * Só é chamado quando o socket está pronto (evento qr ou connection=connecting)
- * e a sessão ainda não está registrada.
+ * Resolve um JID LID para PN usando o mapeamento interno do Baileys.
+ * Retorna o PN (ex: 5544999564227@s.whatsapp.net) ou null se não houver mapeamento.
+ */
+async function resolveLidToPn(jid) {
+  if (!jid || !jid.endsWith('@lid')) return null;
+  try {
+    const pnJid = await sock.signalRepository.lidMapping.getPNForLID(jid);
+    return pnJid || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifica se o autor de uma ação administrativa é o proprietário.
+ * Tenta resolver LID → PN quando necessário.
+ */
+async function isOwnerAuthor(authorJid) {
+  if (!authorJid) return false;
+
+  // 1) Tenta direto (se já for PN)
+  if (authorJid.endsWith('@s.whatsapp.net')) {
+    return resolveSenderNumber(authorJid, null) === config.OWNER_NUMBER;
+  }
+
+  // 2) Se for LID, tenta resolver para PN via mapeamento do Baileys
+  if (authorJid.endsWith('@lid')) {
+    const pnJid = await resolveLidToPn(authorJid);
+    if (pnJid) {
+      return resolveSenderNumber(pnJid, null) === config.OWNER_NUMBER;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Solicita o código de pareamento uma única vez, apenas quando o evento
+ * 'qr' é emitido e a sessão ainda não está registrada.
  */
 async function requestPairingOnce() {
   if (pairingCodeRequested) return;
-  if (sock.authState.creds.registered) return; // já pareado
+  if (sock.authState.creds.registered) return;
+
   pairingCodeRequested = true;
 
   try {
@@ -46,8 +83,6 @@ async function requestPairingOnce() {
   } catch (error) {
     logger.error(`❌ Falha ao solicitar código de pareamento: ${error.message || error}`);
     if (error && error.stack) logger.error(error.stack);
-    // Não reseta a flag imediatamente: aguarda uma reconexão natural
-    // para evitar loop de requisições que pode acionar rate limit.
   }
 }
 
@@ -63,32 +98,27 @@ async function startSock() {
       auth,
       logger,
       printQRInTerminal: false,
-      browser: ['Chrome', 'Chrome', '1.0.0'], // rótulo canônico (evita 400 bad-request)
+      browser: ['Chrome', 'Chrome', '1.0.0'],
       syncFullHistory: false,
       shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
     });
 
-    // Persistência de credenciais
     sock.ev.on('creds.update', saveCreds);
 
     // ========== CONEXÃO ==========
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
-      // Dispara pareamento quando o socket sinaliza disponibilidade
+      // *** CORREÇÃO PRINCIPAL: solicita o código APENAS quando o QR é emitido ***
       if (qr && !sock.authState.creds.registered) {
-        await requestPairingOnce();
-      }
-      if (connection === 'connecting' && !sock.authState.creds.registered) {
-        // Fallback: alguns servidores não emitem 'qr' antes do registering
         await requestPairingOnce();
       }
 
       if (connection === 'open') {
         logger.info('✅ Conectado ao WhatsApp');
         reconnectAttempts = 0;
-        pairingCodeRequested = false; // permite novo pareamento em caso de logout futuro
+        pairingCodeRequested = false;
       }
 
       if (connection === 'close') {
@@ -102,7 +132,7 @@ async function startSock() {
 
         if (isLoggedOut) {
           logger.error('🚫 Sessão encerrada (loggedOut). Remova a pasta de autenticação do disco e pareie novamente.');
-          return; // não reconecta em logout
+          return;
         }
 
         if (isRestartRequired) {
@@ -209,7 +239,6 @@ async function startSock() {
       try {
         const { id: groupJid, action, author, participants } = update;
 
-        // Snapshot após qualquer mudança
         try {
           const metadata = await sock.groupMetadata(groupJid);
           store.saveSnapshot(groupJid, metadata.participants);
@@ -239,7 +268,8 @@ async function startSock() {
         if (action === 'promote' || action === 'demote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
 
-          if (authorJid && !isOwner(authorJid, null)) {
+          // *** MELHORIA: verificação de proprietário com resolução de LID ***
+          if (authorJid && !(await isOwnerAuthor(authorJid))) {
             const label = action === 'promote' ? 'promoção' : 'rebaixamento';
             await sock.sendMessage(groupJid, {
               text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
@@ -259,7 +289,6 @@ async function startSock() {
       }
     });
 
-    // ========== ERROS ==========
     sock.ev.on('connection.update', ({ lastDisconnect }) => {
       if (lastDisconnect?.error) {
         logger.error(`Erro de conexão: ${lastDisconnect.error.message}`);
@@ -282,7 +311,6 @@ logger.info(`📂 DATA_DIR: ${config.DATA_DIR}`);
 
 startSock();
 
-// Encerramento gracioso
 process.on('SIGINT', () => {
   logger.info('🛑 Encerrando bot (SIGINT)...');
   process.exit(0);
