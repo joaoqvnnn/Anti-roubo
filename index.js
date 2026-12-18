@@ -23,6 +23,58 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 let pairingInProgress = false;
 let pairingTimeout = null;
 
+// ========== HELPERS DE ADMIN ==========
+
+async function isBotAdmin(groupJid) {
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    const botNumber = (sock.user?.id || '').split(':')[0].split('@')[0];
+    const botParticipant = meta.participants.find(p => {
+      const pid = (p.id || '').split(':')[0].split('@')[0];
+      return pid === botNumber;
+    });
+    return botParticipant &&
+      (botParticipant.admin === 'admin' || botParticipant.admin === 'superadmin');
+  } catch (e) {
+    logger.warn(`Não foi possível verificar admin: ${e.message}`);
+    return false;
+  }
+}
+
+async function tryDemote(groupJid, jid) {
+  try {
+    await sock.groupParticipantsUpdate(groupJid, [jid], 'demote');
+    logger.info(`⬇️ Rebaixado: ${jid}`);
+    return true;
+  } catch (e) {
+    logger.warn(`Falha ao rebaixar ${jid}: ${e.message}`);
+    return false;
+  }
+}
+
+async function tryPromote(groupJid, jids) {
+  if (!jids || jids.length === 0) return false;
+  try {
+    await sock.groupParticipantsUpdate(groupJid, jids, 'promote');
+    logger.info(`⬆️ Promovidos: ${jids.join(', ')}`);
+    return true;
+  } catch (e) {
+    logger.warn(`Falha ao promover ${jids.join(', ')}: ${e.message}`);
+    return false;
+  }
+}
+
+async function tryAdd(groupJid, jid) {
+  try {
+    await sock.groupParticipantsUpdate(groupJid, [jid], 'add');
+    logger.info(`➕ Adicionado de volta: ${jid}`);
+    return true;
+  } catch (e) {
+    logger.warn(`Falha ao readicionar ${jid}: ${e.message}`);
+    return false;
+  }
+}
+
 // ========== HANDLERS DO TELEGRAM ==========
 
 async function onPairRequest(chatId, numberArg) {
@@ -30,25 +82,16 @@ async function onPairRequest(chatId, numberArg) {
   if (!number || !/^\d{10,15}$/.test(number)) {
     return telegram.send(chatId, '❌ Número inválido. Exemplo: /pair 5544999564227');
   }
-  if (!sock) {
-    return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde alguns segundos e tente novamente.');
-  }
-  if (sock.authState.creds.registered) {
-    return telegram.send(chatId, '✅ O bot já está pareado e conectado ao WhatsApp.');
-  }
-  if (pairingInProgress) {
-    return telegram.send(chatId, '⏳ Já existe um pareamento em andamento. Aguarde o código.');
-  }
+  if (!sock) return telegram.send(chatId, '❌ Bot ainda inicializando. Aguarde.');
+  if (sock.authState.creds.registered) return telegram.send(chatId, '✅ O bot já está pareado.');
+  if (pairingInProgress) return telegram.send(chatId, '⏳ Já existe um pareamento em andamento.');
 
   pairingInProgress = true;
   await telegram.send(chatId, `📲 Solicitando código de pareamento para ${number}...`);
 
   try {
     const code = await sock.requestPairingCode(number);
-    if (!code) {
-      pairingInProgress = false;
-      return telegram.send(chatId, '❌ O WhatsApp retornou um código vazio. Tente novamente.');
-    }
+    if (!code) { pairingInProgress = false; return telegram.send(chatId, '❌ Código vazio.'); }
 
     await telegram.send(
       chatId,
@@ -65,7 +108,7 @@ async function onPairRequest(chatId, numberArg) {
     pairingTimeout = setTimeout(() => {
       if (pairingInProgress) {
         pairingInProgress = false;
-        telegram.sendOwner('⏳ O tempo para usar o código expirou. Use /pair para gerar um novo.');
+        telegram.sendOwner('⏳ Código expirou. Use /pair para gerar outro.');
       }
     }, 5 * 60 * 1000);
   } catch (error) {
@@ -77,12 +120,8 @@ async function onPairRequest(chatId, numberArg) {
       const waitMin = 15 + Math.floor(Math.random() * 25);
       await telegram.send(
         chatId,
-        `⏳ *Rate limit atingido pelo WhatsApp*\n\n` +
-          `Muitas tentativas em pouco tempo. Aguarde cerca de *${waitMin} minutos* antes de tentar novamente.\n\n` +
-          `⚠️ Não reinicie o bot neste período — isso prolonga o bloqueio.`
+        `⏳ *Rate limit atingido pelo WhatsApp*\n\nAguarde cerca de *${waitMin} minutos* antes de tentar novamente.\n\n⚠️ Não reinicie o bot neste período.`
       );
-    } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
-      await telegram.send(chatId, `❌ Número rejeitado pelo WhatsApp: \`${msg}\``);
     } else {
       await telegram.send(chatId, `❌ Erro: \`${msg}\``);
     }
@@ -91,18 +130,17 @@ async function onPairRequest(chatId, numberArg) {
 
 async function onStatusRequest() {
   const lines = ['📊 *STATUS DO BOT ANTI-ROUBO*', ''];
-  if (!sock) {
-    lines.push('🔌 WhatsApp: ❌ Não inicializado');
-  } else if (sock.authState.creds.registered) {
+  if (!sock) lines.push('🔌 WhatsApp: ❌ Não inicializado');
+  else if (sock.authState.creds.registered) {
     lines.push('🔌 WhatsApp: ✅ Pareado');
     if (sock.user?.id) lines.push(`👤 Conta: ${sock.user.id}`);
-  } else {
-    lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
-  }
+  } else lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
+
   lines.push(`📞 Número configurado: ${config.PAIRING_NUMBER}`);
   lines.push(`👑 Número autorizado: ${config.OWNER_NUMBER}`);
   lines.push(`👥 Grupos protegidos: ${store.getGuardedGroups().length}`);
   lines.push(`📋 Incidentes: ${store.getIncidentCount()}`);
+  lines.push(`🚨 Emergência: ${protection.isEmergencyMode() ? `ATIVO (${protection.getEmergencyReason()})` : 'Inativo'}`);
   return lines.join('\n');
 }
 
@@ -133,8 +171,7 @@ async function startSock() {
       if (qr && !sock.authState.creds.registered) {
         logger.info('📱 QR recebido. Aguardando /pair via Telegram.');
         await telegram.sendOwner(
-          '📱 *WhatsApp aguardando pareamento*\n\n' +
-            'Envie /pair para gerar o código de 8 dígitos.\n\n' +
+          '📱 *WhatsApp aguardando pareamento*\n\nEnvie /pair para gerar o código de 8 dígitos.\n\n' +
             `📞 Número configurado: ${config.PAIRING_NUMBER}`
         );
       }
@@ -163,19 +200,19 @@ async function startSock() {
           return;
         }
         if (isRestartRequired) {
-          logger.info('♻️ restartRequired recebido. Reconectando imediatamente...');
+          logger.info('♻️ restartRequired. Reconectando imediatamente...');
           await startSock();
           return;
         }
         if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           reconnectAttempts++;
           const waitMs = Math.min(5000 * reconnectAttempts, 30000);
-          logger.warn(`⏳ Reconectando em ${waitMs / 1000}s (tentativa ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
+          logger.warn(`⏳ Reconectando em ${waitMs / 1000}s (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
           await delay(waitMs);
           await startSock();
         } else {
-          logger.error('❌ Número máximo de tentativas de reconexão atingido.');
-          await telegram.sendOwner('❌ Máximo de tentativas de reconexão atingido. O bot parou.');
+          logger.error('❌ Máximo de tentativas de reconexão atingido.');
+          await telegram.sendOwner('❌ Máximo de tentativas de reconexão atingido.');
           process.exit(1);
         }
       }
@@ -192,14 +229,12 @@ async function startSock() {
           if (!groupJid || !groupJid.endsWith('@g.us')) continue;
 
           const fromMe = Boolean(msg.key.fromMe);
-
           const text =
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text ||
             msg.message.imageMessage?.caption ||
             msg.message.videoMessage?.caption ||
             '';
-
           if (!text) continue;
 
           const participant = msg.key.participant || (fromMe ? sock.user?.id : undefined);
@@ -208,58 +243,37 @@ async function startSock() {
 
           const isOwnerMsg = fromMe || (await isOwnerAsync(participant, participantAlt, sock));
 
-          // Comandos sempre funcionam (o próprio /guard ativa o grupo)
           const commandResponse = await handleCommand(text, participant, participantAlt, groupJid, {
-            fromMe,
-            sock,
+            fromMe, sock,
           });
           if (commandResponse) {
             await sock.sendMessage(groupJid, { text: commandResponse }, { quoted: msg });
             continue;
           }
 
-          // Mensagens do proprietário/bot não passam pela proteção
           if (isOwnerMsg) continue;
-
-          // *** Só aplica proteção em grupos vinculados via /guard ***
           if (!store.isGroupGuarded(groupJid)) continue;
 
-          // ===== ANTI-LINK =====
+          // ANTI-LINK
           const linkResult = protection.analyzeMessageForLink(text);
           if (linkResult) {
             try {
               await sock.sendMessage(groupJid, {
-                delete: {
-                  remoteJid: groupJid,
-                  fromMe: false,
-                  id: msg.key.id,
-                  participant: msg.key.participant,
-                },
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant },
               });
-            } catch (e) {
-              logger.warn(`Não foi possível apagar mensagem suspeita: ${e.message}`);
-            }
-            await sock.sendMessage(groupJid, {
-              text: `⚠️ Link suspeito detectado (${linkResult.reason}). Mensagem removida.`,
-            });
+            } catch (e) { logger.warn(`Não foi possível apagar: ${e.message}`); }
+            await sock.sendMessage(groupJid, { text: `⚠️ Link suspeito detectado (${linkResult.reason}). Mensagem removida.` });
             continue;
           }
 
-          // ===== ANTI-SPAM =====
+          // ANTI-SPAM
           const spamDetected = protection.trackSpam(groupJid, senderNumber, text);
           if (spamDetected) {
             try {
               await sock.sendMessage(groupJid, {
-                delete: {
-                  remoteJid: groupJid,
-                  fromMe: false,
-                  id: msg.key.id,
-                  participant: msg.key.participant,
-                },
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant },
               });
-            } catch (e) {
-              logger.warn(`Não foi possível apagar mensagem de spam: ${e.message}`);
-            }
+            } catch (e) { logger.warn(`Não foi possível apagar: ${e.message}`); }
             await sock.sendMessage(groupJid, { text: '🚫 Spam detectado. Mensagem removida.' });
           }
         } catch (err) {
@@ -272,46 +286,132 @@ async function startSock() {
     sock.ev.on('group-participants.update', async (update) => {
       try {
         const { id: groupJid, action, author, participants } = update;
-
-        // *** Só monitora grupos vinculados via /guard ***
         if (!store.isGroupGuarded(groupJid)) return;
 
         try {
           const metadata = await sock.groupMetadata(groupJid);
           store.saveSnapshot(groupJid, metadata.participants);
-        } catch (e) {
-          logger.warn(`Não foi possível salvar snapshot: ${e.message}`);
-        }
+        } catch (e) { logger.warn(`Snapshot falhou: ${e.message}`); }
 
         const authorJid = author || null;
-        const affected = (participants || []).map((p) => (typeof p === 'string' ? p : p.id));
+        const affected = (participants || []).map(p => (typeof p === 'string' ? p : p.id));
 
+        // Verifica se o autor é o dono
+        const authorIsOwner = authorJid ? await isOwnerAsync(authorJid, null, sock) : false;
+
+        // Verifica se o dono está entre os afetados
+        let ownerAffected = false;
+        for (const p of affected) {
+          if (await isOwnerAsync(p, null, sock)) { ownerAffected = true; break; }
+        }
+
+        const botIsAdmin = await isBotAdmin(groupJid);
+
+        // ===== REMOÇÃO =====
         if (action === 'remove') {
           const emergency = protection.trackRemoval(groupJid, affected.length);
           store.addIncident('PARTICIPANT_REMOVE', {
             groupJid, author: authorJid, participants: affected, emergencyActivated: emergency,
           });
-          if (emergency) {
+
+          // Proteção do dono removido por não-dono
+          if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner) {
+            protection.setEmergency('owner_removed');
+            store.addIncident('OWNER_PROTECTED', { groupJid, action: 'remove', author: authorJid });
+
+            if (botIsAdmin) {
+              const ownerJid = sock.user?.id;
+              if (ownerJid) await tryAdd(groupJid, ownerJid);
+              if (authorJid) await tryDemote(groupJid, authorJid);
+            }
+            await sock.sendMessage(groupJid, {
+              text: '🚨 *TENTATIVA DE GOLPE*: o dono foi removido por um administrador não autorizado. Ação revertida (se o bot tiver permissão).',
+            });
+            await telegram.sendOwner(`🚨 Dono removido no grupo ${groupJid} por ${authorJid}.`);
+          } else if (emergency) {
             await sock.sendMessage(groupJid, {
               text: '🚨 *MODO DE EMERGÊNCIA ATIVADO*: Remoções em massa detectadas. Verifique o grupo imediatamente.',
             });
+            await telegram.sendOwner(`🚨 Remoções em massa no grupo ${groupJid}.`);
           }
         }
 
-        if (action === 'promote' || action === 'demote') {
+        // ===== PROMOÇÃO =====
+        if (action === 'promote') {
           protection.handleAdminAction(action, groupJid, authorJid, affected);
-          const ownerAction = authorJid ? await isOwnerAsync(authorJid, null, sock) : false;
-          if (authorJid && !ownerAction) {
-            const label = action === 'promote' ? 'promoção' : 'rebaixamento';
+          if (authorJid && !authorIsOwner) {
             await sock.sendMessage(groupJid, {
-              text: `⚠️ *Alerta*: ${label} de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
+              text: `⚠️ *Alerta*: promoção de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
             });
           }
         }
 
+        // ===== REBAIXAMENTO =====
+        if (action === 'demote') {
+          protection.handleAdminAction(action, groupJid, authorJid, affected);
+
+          // Caso 1: o dono foi rebaixado por não-dono
+          if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner) {
+            protection.setEmergency('owner_demoted');
+            store.addIncident('OWNER_PROTECTED', { groupJid, action: 'demote', author: authorJid });
+
+            if (botIsAdmin) {
+              const ownerJid = sock.user?.id;
+              if (ownerJid) await tryPromote(groupJid, [ownerJid]);
+              if (authorJid) await tryDemote(groupJid, authorJid);
+            }
+            await sock.sendMessage(groupJid, {
+              text: '🚨 *TENTATIVA DE GOLPE*: o dono foi rebaixado por um administrador não autorizado. Ação revertida (se o bot tiver permissão).',
+            });
+            await telegram.sendOwner(`🚨 Dono rebaixado no grupo ${groupJid} por ${authorJid}.`);
+            return;
+          }
+
+          // Caso 2: rebaixamento em massa por não-dono (roubo de administração)
+          if (authorJid && !authorIsOwner) {
+            const result = protection.trackAdminDemotion(groupJid, authorJid, affected);
+
+            if (result.triggered) {
+              protection.setEmergency('admin_abuse');
+              logger.warn(`🚨 Abuso administrativo detectado: ${result.author} rebaixou ${result.count} em ${config.ADMIN_ABUSE_WINDOW_MS / 1000}s`);
+
+              if (botIsAdmin) {
+                // Rebaixa o infrator e re-promove quem foi rebaixado
+                await tryDemote(groupJid, result.author);
+                await tryPromote(groupJid, result.targets);
+              }
+
+              await sock.sendMessage(groupJid, {
+                text:
+                  `🚨 *MODO DE EMERGÊNCIA ATIVADO* — tentativa de roubo de administração!\n\n` +
+                  `👤 Infrator: ${result.author}\n` +
+                  `⬇️ Rebaixou: ${result.count} membro(s) em ${config.ADMIN_ABUSE_WINDOW_MS / 1000}s\n` +
+                  (botIsAdmin
+                    ? `✅ Ação revertida: infrator rebaixado e membros re-promovidos.`
+                    : `⚠️ Bot não é admin — não foi possível reverter. Promova o bot a admin.`),
+              });
+
+              await telegram.sendOwner(
+                `🚨 *Abuso administrativo* no grupo ${groupJid}\n` +
+                `Infrator: ${result.author}\nRebaixou ${result.count} membro(s).` +
+                (botIsAdmin ? ' Revertido.' : ' Não revertido (bot não é admin).')
+              );
+
+              protection.clearAdminTracker(groupJid);
+            } else {
+              // Ainda não atingiu o limite: apenas alerta
+              await sock.sendMessage(groupJid, {
+                text: `⚠️ *Alerta*: rebaixamento de administrador executada por ${authorJid}. O proprietário autorizado é ${config.OWNER_NUMBER}@s.whatsapp.net.`,
+              });
+            }
+          }
+        }
+
+        // ===== ADIÇÃO =====
         if (action === 'add') {
           store.addIncident('PARTICIPANT_ADD', { groupJid, author: authorJid, participants: affected });
         }
+
       } catch (err) {
         logger.error(`Erro ao processar atualização de participantes: ${err.message}`);
       }
@@ -337,9 +437,7 @@ const telegramReady = telegram.setup(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_
   onStatus: onStatusRequest,
 });
 
-if (!telegramReady) {
-  logger.warn('⚠️ Telegram não configurado.');
-}
+if (!telegramReady) logger.warn('⚠️ Telegram não configurado.');
 
 telegram.sendOwner(
   '🚀 *Bot ANTI-ROUBO iniciado*\n\n' +
