@@ -3,10 +3,11 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
+
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason
-} from 'baileys';
+} from '@whiskeysockets/baileys';
 
 const ROOT = process.cwd();
 const DATA_DIR = path.join(ROOT, 'data');
@@ -14,6 +15,7 @@ const AUTH_DIR = path.join(ROOT, 'auth_info');
 const DB_FILE = path.join(DATA_DIR, 'state.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(AUTH_DIR, { recursive: true });
 
 const OWNER_NUMBER = String(process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const PAIRING_NUMBER = String(process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
@@ -51,10 +53,11 @@ let state = loadState();
 const removalEvents = new Map();
 const messageFlood = new Map();
 
-let sock;
+let sock = null;
 let starting = false;
-let reconnecting = false;
+let reconnectTimer = null;
 let pairingRequested = false;
+let pairingInProgress = false;
 
 function saveState() {
   const temp = DB_FILE + '.tmp';
@@ -174,18 +177,13 @@ function inspectLinks(text) {
 
     if (blocked.some(domain => domainMatches(host, domain))) {
       explicitlyBlocked.push(link);
-      continue;
-    }
-
-    if (!allowed.some(domain => domainMatches(host, domain))) {
+    } else if (!allowed.some(domain => domainMatches(host, domain))) {
       suspicious.push(link);
     }
   }
 
   return {
     links,
-    suspicious,
-    explicitlyBlocked,
     blocked: [...new Set([...suspicious, ...explicitlyBlocked])]
   };
 }
@@ -215,18 +213,6 @@ async function getGroupMetadata(groupId = state.groupId) {
   } catch {
     return null;
   }
-}
-
-async function botIsAdmin(groupId) {
-  const metadata = await getGroupMetadata(groupId);
-  const myNumber = jidToNumber(sock?.user?.id);
-
-  return Boolean(
-    metadata?.participants?.some(p =>
-      jidToNumber(p.id) === myNumber &&
-      (p.admin === 'admin' || p.admin === 'superadmin')
-    )
-  );
 }
 
 async function handleCommand(groupId, sender, text) {
@@ -302,7 +288,7 @@ async function handleCommand(groupId, sender, text) {
     `Links permitidos: ${state.allowedLinks.length}\n` +
     `Links bloqueados: ${state.blockedLinks.length}\n` +
     `Administradores confiáveis extras: ${state.trustedAdmins.length}\n\n` +
-    `As listas podem ser editadas em data/state.json.`
+    `Listas editáveis em data/state.json.`
   );
 
   return true;
@@ -362,8 +348,7 @@ async function handleParticipantUpdate(update) {
         await ownerAlert(
           `⚠️ Promoção detectada.\n` +
           `Quem promoveu: ${actorNumber || 'não identificado'}.\n` +
-          `Novo administrador: ${jidToNumber(promoted)}.\n` +
-          `Ação registrada para análise.`
+          `Novo administrador: ${jidToNumber(promoted)}.`
         );
       }
     }
@@ -381,7 +366,7 @@ async function handleParticipantUpdate(update) {
         await ownerAlert(
           `🚨 Alteração de cargo do proprietário detectada.\n` +
           `Autor informado: ${actorNumber || 'não identificado'}.\n` +
-          `O bot não pode garantir a reversão.`
+          `O bot não garante a reversão.`
         );
       }
     }
@@ -390,7 +375,11 @@ async function handleParticipantUpdate(update) {
   if (action === 'add') {
     const metadata = await getGroupMetadata(groupId);
     const current = (metadata?.participants || []).map(p => p.id);
-    state.removedSnapshot = [...new Set([...state.removedSnapshot, ...current])];
+
+    state.removedSnapshot = [
+      ...new Set([...state.removedSnapshot, ...current])
+    ];
+
     saveState();
   }
 }
@@ -444,7 +433,7 @@ async function handleIncomingMessage(message) {
     try {
       await sock.sendMessage(groupId, { delete: message.key });
     } catch (error) {
-      console.error('Falha ao tentar apagar link:', error.message);
+      console.error('Falha ao apagar link:', error.message);
     }
 
     logIncident('LINK NÃO AUTORIZADO OU BLOQUEADO', {
@@ -459,6 +448,15 @@ async function handleIncomingMessage(message) {
   }
 }
 
+function scheduleRestart() {
+  if (reconnectTimer) return;
+
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    start().catch(console.error);
+  }, 3000);
+}
+
 async function start() {
   if (starting) return;
   starting = true;
@@ -467,7 +465,7 @@ async function start() {
     const { state: authState, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
-    sock = makeWASocket({
+    const currentSock = makeWASocket({
       auth: authState,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
@@ -475,27 +473,35 @@ async function start() {
       syncFullHistory: false
     });
 
-    sock.ev.on('creds.update', saveCreds);
+    sock = currentSock;
 
-    sock.ev.on('connection.update', async update => {
+    currentSock.ev.on('creds.update', saveCreds);
+
+    currentSock.ev.on('connection.update', async update => {
       const { connection, lastDisconnect, qr } = update;
 
-      if (qr && !authState.creds.registered && !pairingRequested) {
+      if (
+        qr &&
+        !authState.creds.registered &&
+        !pairingRequested &&
+        !pairingInProgress
+      ) {
         pairingRequested = true;
+        pairingInProgress = true;
 
         try {
-          const code = await sock.requestPairingCode(PAIRING_NUMBER);
+          const code = await currentSock.requestPairingCode(PAIRING_NUMBER);
 
-          console.log('');
           console.log('====================================');
           console.log('CÓDIGO DE PAREAMENTO DO WHATSAPP');
           console.log(code);
           console.log('====================================');
-          console.log('Digite o código no WhatsApp da conta conectada.');
-          console.log('');
+          console.log('Use o código no WhatsApp da conta colombiana.');
         } catch (error) {
           pairingRequested = false;
-          console.error('Erro ao gerar código de pareamento:', error.message);
+          console.error('Erro ao gerar código:', error.message);
+        } finally {
+          pairingInProgress = false;
         }
       }
 
@@ -509,29 +515,31 @@ async function start() {
         const code = lastDisconnect?.error?.output?.statusCode;
 
         console.log('Conexão encerrada. Código:', code);
-        starting = false;
 
         if (code === DisconnectReason.loggedOut) {
-          console.error('Sessão encerrada pelo WhatsApp. Será necessário parear novamente.');
+          console.error('Sessão encerrada. Será necessário parear novamente.');
+          starting = false;
           return;
         }
 
-        if (!reconnecting) {
-          reconnecting = true;
-
-          setTimeout(() => {
-            reconnecting = false;
-            start().catch(console.error);
-          }, 3000);
+        if (code === DisconnectReason.restartRequired) {
+          console.log('Reinício solicitado pelo WhatsApp após pareamento.');
         }
+
+        if (sock === currentSock) {
+          sock = null;
+        }
+
+        starting = false;
+        scheduleRestart();
       }
     });
 
-    sock.ev.on('group-participants.update', update => {
+    currentSock.ev.on('group-participants.update', update => {
       handleParticipantUpdate(update).catch(console.error);
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    currentSock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
 
       for (const message of messages) {
@@ -544,18 +552,12 @@ async function start() {
     });
 
     starting = false;
+    console.log('Socket iniciado. Aguardando conexão do WhatsApp.');
 
   } catch (error) {
     starting = false;
     console.error('Erro ao iniciar o bot:', error);
-
-    if (!reconnecting) {
-      reconnecting = true;
-      setTimeout(() => {
-        reconnecting = false;
-        start().catch(console.error);
-      }, 5000);
-    }
+    scheduleRestart();
   }
 }
 
