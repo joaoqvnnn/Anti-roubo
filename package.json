@@ -1,7 +1,7 @@
 {
   "name": "anti-roubo-bot",
-  "version": "1.3.0",
-  "description": "Bot de segurança anti-roubo para grupos do WhatsApp com controle via Telegram",
+  "version": "9.8.0",
+  "description": "Bot Anti-Roubo / Fera Bot para WhatsApp com proteção de grupos, menus interativos por enquete e suporte a figurinhas",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
@@ -14,6 +14,7 @@
     "@whiskeysockets/baileys": "^7.2.3",
     "dotenv": "^16.4.5",
     "node-telegram-bot-api": "^0.66.0",
-    "pino": "^9.0.0"
+    "pino": "^9.0.0",
+    "sharp": "^0.33.4"
   }
 }
