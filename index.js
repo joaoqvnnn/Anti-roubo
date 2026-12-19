@@ -37,7 +37,7 @@ const CONFIG = {
   DATA_DIR: process.env.DATA_DIR || './data',
   PORT: process.env.PORT || 3000,
   BOT_NAME: 'Anti-Roubo Bot',
-  VERSION: '9.8.1',
+  VERSION: '9.8.2',
   DEFAULT_PREFIX: '/',
   OWNER_DISPLAY: process.env.OWNER_NUMBER ? `+${process.env.OWNER_NUMBER.replace(/\D/g, '')}` : 'Dono',
   ALLOWED_DOMAINS: [
@@ -705,6 +705,7 @@ async function sendSectionDetails(sock, groupJid, kind, sectionName, actorJid, m
         `┃ ⚠️ Advertir: \`${prefix}adv motivo\``,
         `┃ 🧹 Limpar advertências: \`${prefix}limpar-adv\``,
         `┃ 📢 Marcar todos: \`${prefix}hidetag texto\``,
+        `┃ 💣 Expulsar todos: \`${prefix}kickall\` (ou \`${prefix}tirar-todos\`)`,
         `┃ 🔗 Link do grupo: \`${prefix}link-grupo\``, '',
         backText
       ].join('\n'),
@@ -1728,8 +1729,10 @@ async function handleCommand(ctx) {
     }
   }
 
+  // ===== COMANDOS ADMIN =====
   const adminCommands = [
     'admin', 'promover', 'rebaixar', 'rebeixar', 'tirar', 'remover', 'ban', 'bam',
+    'kickall', 'tirar-todos', 'limpar-todos', 'nuke',
     'adv', 'advertencia', 'ver-adv', 'limpar-adv', 'abrir', 'fechar', 'hidetag',
     'link-grupo', 'welcome', 'exit', 'setwelcome', 'legendabv', 'add-img-welcome',
     'antilink', 'antistatus', 'antispam', 'antinuke', 'antigolpe', 'antitrava',
@@ -1740,6 +1743,109 @@ async function handleCommand(ctx) {
 
   if (!senderIsAdmin && !senderIsOwner) {
     await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para executar comandos administrativos.' }, { quoted: msg });
+    return true;
+  }
+
+  // ===== EXPULSÃO EM MASSA (KICKALL / NUKAR MEMBROS) =====
+  if (['kickall', 'tirar-todos', 'limpar-todos', 'nuke'].includes(cmd)) {
+    if (!botAdminNow) {
+      await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser administrador do grupo para expulsar todos.' }, { quoted: msg });
+      return true;
+    }
+
+    const allParticipants = meta?.participants || [];
+    const botIsSuper = allParticipants.some(mp =>
+      participantMatches(mp, sock.user?.id, sock.user?.lid) && mp.admin === 'superadmin'
+    );
+
+    const toRemove = [];
+    const skipped = [];
+
+    for (const p of allParticipants) {
+      if (isBotJid(p.id, sock) || participantMatches(p, sock.user?.id, sock.user?.lid)) {
+        skipped.push(p);
+        continue;
+      }
+      if (isOwnerJid(p.id, sock) || isOwnerJid(p.phoneNumber, sock)) {
+        skipped.push(p);
+        continue;
+      }
+
+      const targetIsAdmin = p.admin === 'admin' || p.admin === 'superadmin';
+      if (targetIsAdmin) {
+        if (botIsSuper && p.admin === 'admin') {
+          toRemove.push(p);
+        } else {
+          skipped.push(p);
+        }
+      } else {
+        toRemove.push(p);
+      }
+    }
+
+    if (!toRemove.length) {
+      await sock.sendMessage(groupJid, {
+        text: '⚠️ Nenhum membro elegível para remoção (todos são admins/dono ou protegidos).'
+      }, { quoted: msg });
+      return true;
+    }
+
+    await sock.sendMessage(groupJid, {
+      text: `💣 *Expulsão em massa iniciada!*\n\n👥 Alvos: ${toRemove.length}\n🛡️ Preservados: ${skipped.length}\n⏳ Removendo em lotes para evitar bloqueio...`
+    }, { quoted: msg });
+
+    let removedCount = 0;
+    let failedCount = 0;
+    const chunkSize = 10;
+
+    for (let i = 0; i < toRemove.length; i += chunkSize) {
+      const chunk = toRemove.slice(i, i + chunkSize);
+      const adminsInChunk = chunk.filter(p => p.admin === 'admin').map(p => p.id).filter(Boolean);
+      const normalsInChunk = chunk.filter(p => p.admin !== 'admin').map(p => p.id).filter(Boolean);
+
+      if (adminsInChunk.length) {
+        try {
+          await sock.groupParticipantsUpdate(groupJid, adminsInChunk, 'demote');
+          await delay(1000);
+        } catch (e) { logger.warn(`Demote lote falhou: ${e.message}`); }
+
+        try {
+          await sock.groupParticipantsUpdate(groupJid, adminsInChunk, 'remove');
+          removedCount += adminsInChunk.length;
+        } catch (e) {
+          failedCount += adminsInChunk.length;
+          logger.warn(`Remove admins falhou: ${e.message}`);
+        }
+      }
+
+      if (normalsInChunk.length) {
+        try {
+          await sock.groupParticipantsUpdate(groupJid, normalsInChunk, 'remove');
+          removedCount += normalsInChunk.length;
+        } catch (e) {
+          failedCount += normalsInChunk.length;
+          logger.warn(`Remove membros falhou: ${e.message}`);
+        }
+      }
+
+      await delay(1500);
+    }
+
+    addIncident('KICK_ALL', {
+      groupJid,
+      author: participant,
+      removed: removedCount,
+      failed: failedCount,
+      skipped: skipped.length,
+    });
+    telegram.notifyOwner(
+      `💣 *Expulsão em massa* no grupo ${group.name || groupJid}\n` +
+      `Removidos: ${removedCount}\nFalhas: ${failedCount}\nPreservados: ${skipped.length}`
+    );
+
+    await sock.sendMessage(groupJid, {
+      text: `✅ *Expulsão concluída!*\n\n➖ Removidos: ${removedCount}\n⚠️ Falhas: ${failedCount}\n🛡️ Preservados (dono/bot/admins): ${skipped.length}`
+    }, { quoted: msg });
     return true;
   }
 
