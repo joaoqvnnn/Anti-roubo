@@ -30,13 +30,17 @@ function collectOwnIds(sock) {
   return ids;
 }
 
+/**
+ * Verifica sincronamente se o JID/alt informado é o proprietário autorizado.
+ * CORRIGIDO: agora verifica apenas o JID/alt do alvo/remetente, sem misturar ownIds.
+ */
 function isOwnerSync(jid, altJid, sock) {
-  const candidates = [];
-  if (jid) candidates.push(normalizeJid(jid));
-  if (altJid) candidates.push(normalizeJid(altJid));
-  const ownIds = collectOwnIds(sock);
-  candidates.push(...ownIds);
+  const targets = [];
+  if (jid) targets.push(normalizeJid(jid));
+  if (altJid) targets.push(normalizeJid(altJid));
+  if (!targets.length) return false;
 
+  const ownIds = collectOwnIds(sock);
   const ownerPn = config.OWNER_NUMBER ? `${config.OWNER_NUMBER}@s.whatsapp.net` : null;
   const sameNumber = Boolean(
     config.OWNER_NUMBER &&
@@ -44,28 +48,25 @@ function isOwnerSync(jid, altJid, sock) {
     config.OWNER_NUMBER === config.PAIRING_NUMBER
   );
 
-  for (const c of candidates) {
+  for (const c of targets) {
     if (!c) continue;
     if (ownerPn && c === ownerPn) return true;
     if (config.OWNER_NUMBER && c.endsWith('@s.whatsapp.net') && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
     if (sameNumber && ownIds.includes(c)) return true;
-  }
-
-  if (!config.OWNER_NUMBER) {
-    for (const c of candidates) {
-      if (c && ownIds.includes(c)) return true;
-    }
+    if (!config.OWNER_NUMBER && ownIds.includes(c)) return true;
   }
   return false;
 }
 
+/**
+ * Versão assíncrona: tenta também resolver LID -> PN via mapeamento do Baileys.
+ * CORRIGIDO: não inclui ownIds como alvos.
+ */
 async function isOwnerAsync(jid, altJid, sock) {
   if (isOwnerSync(jid, altJid, sock)) return true;
 
-  const ownIds = collectOwnIds(sock);
-  const rawCandidates = [jid, altJid, ...ownIds].filter(Boolean);
-
-  for (const raw of rawCandidates) {
+  const targets = [jid, altJid].filter(Boolean);
+  for (const raw of targets) {
     const norm = normalizeJid(raw);
     if (norm.endsWith('@lid')) {
       try {
@@ -73,7 +74,8 @@ async function isOwnerAsync(jid, altJid, sock) {
         const pn1 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(norm);
         const pn2 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(userPart);
         for (const pn of [pn1, pn2].filter(Boolean)) {
-          if (getPhoneNumber(pn) === config.OWNER_NUMBER) return true;
+          if (config.OWNER_NUMBER && getPhoneNumber(pn) === config.OWNER_NUMBER) return true;
+          if (!config.OWNER_NUMBER && collectOwnIds(sock).includes(normalizeJid(pn))) return true;
         }
       } catch {}
     }
@@ -83,10 +85,10 @@ async function isOwnerAsync(jid, altJid, sock) {
 
 function isBotSync(jid, altJid, sock) {
   const ownIds = collectOwnIds(sock);
-  const candidates = [];
-  if (jid) candidates.push(normalizeJid(jid));
-  if (altJid) candidates.push(normalizeJid(altJid));
-  return candidates.some(c => c && ownIds.includes(c));
+  const targets = [];
+  if (jid) targets.push(normalizeJid(jid));
+  if (altJid) targets.push(normalizeJid(altJid));
+  return targets.some(c => c && ownIds.includes(c));
 }
 
 function sanitizeText(text) {
