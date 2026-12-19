@@ -13,6 +13,10 @@ function getPhoneNumber(jid) {
   return normalizeJid(jid).split('@')[0];
 }
 
+function digitsOnly(s) {
+  return String(s || '').replace(/\D/g, '');
+}
+
 function resolveSenderNumber(jid, altJid) {
   const primary = normalizeJid(jid);
   const alt = altJid ? normalizeJid(altJid) : '';
@@ -30,10 +34,6 @@ function collectOwnIds(sock) {
   return ids;
 }
 
-/**
- * Verifica sincronamente se o JID/alt informado é o proprietário autorizado.
- * CORRIGIDO: agora verifica apenas o JID/alt do alvo/remetente, sem misturar ownIds.
- */
 function isOwnerSync(jid, altJid, sock) {
   const targets = [];
   if (jid) targets.push(normalizeJid(jid));
@@ -58,10 +58,6 @@ function isOwnerSync(jid, altJid, sock) {
   return false;
 }
 
-/**
- * Versão assíncrona: tenta também resolver LID -> PN via mapeamento do Baileys.
- * CORRIGIDO: não inclui ownIds como alvos.
- */
 async function isOwnerAsync(jid, altJid, sock) {
   if (isOwnerSync(jid, altJid, sock)) return true;
 
@@ -94,16 +90,38 @@ function isBotSync(jid, altJid, sock) {
 function sanitizeText(text) {
   if (typeof text !== 'string') return '';
   return text
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u2000-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, '')
+    .replace(/\*|_|~|`|>|\|\|/g, ' ')
     .normalize('NFKC');
+}
+
+function normalizeHomoglyphs(s) {
+  return s
+    .replace(/[аΑα]/g, 'a')
+    .replace(/[еΕε]/g, 'e')
+    .replace(/[оΟο]/g, 'o')
+    .replace(/[рΡρ]/g, 'p')
+    .replace(/[сϲ]/g, 'c')
+    .replace(/[уΥυ]/g, 'y')
+    .replace(/[хΧχ]/g, 'x')
+    .replace(/[іΙι]/g, 'i')
+    .replace(/[јЈ]/g, 'j')
+    .replace(/[ѕ]/g, 's')
+    .replace(/[ԁ]/g, 'd')
+    .replace(/[ԛ]/g, 'q')
+    .replace(/[ԝ]/g, 'w')
+    .replace(/[。｡․∙⋅•]/g, '.');
 }
 
 function deobfuscateForLinkCheck(raw) {
   let s = sanitizeText(raw);
+  s = normalizeHomoglyphs(s);
   s = s.replace(/\s*\[\s*\.\s*\]\s*/g, '.')
        .replace(/\s*\(\s*\.\s*\)\s*/g, '.')
        .replace(/\s*\{\s*\.\s*\}\s*/g, '.')
        .replace(/\s+dot\s+/gi, '.')
+       .replace(/\s*\[\s*:\s*\]\s*/g, ':')
+       .replace(/\bhxxp(s?)\b/gi, 'http$1')
        .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\/?/gi, m => m.replace(/\s+/g, ''));
 
   if (/(?:h\s*t\s*t\s*p)/i.test(raw)) {
@@ -112,35 +130,61 @@ function deobfuscateForLinkCheck(raw) {
   return s;
 }
 
+function hostMatches(host, list) {
+  return list.some(d => host === d || host.endsWith('.' + d));
+}
+
 function checkLink(rawText) {
   const clean = deobfuscateForLinkCheck(rawText);
+  const raw = String(rawText || '');
 
   for (const pattern of config.BLOCKED_INVITE_PATTERNS) {
-    if (pattern.test(clean)) {
-      return { isSuspicious: true, reason: 'convite_whatsapp', matched: clean.match(pattern)[0] };
-    }
+    const m = clean.match(pattern) || raw.match(pattern);
+    if (m) return { isSuspicious: true, reason: 'convite_whatsapp', matched: m[0] };
   }
 
   if (/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/\S*)?/i.test(clean)) {
-    return { isSuspicious: true, reason: 'ip_direto', matched: clean.match(/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}\S*/i)[0] };
+    return {
+      isSuspicious: true,
+      reason: 'ip_direto',
+      matched: clean.match(/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}\S*/i)[0]
+    };
   }
 
-  const urlRegex = /(https?:\/\/[^\s]+)/gi;
-  const urls = clean.match(urlRegex) || [];
+  const urls = [];
+  const schemeRegex = /(https?:\/\/[^\s]+)/gi;
+  const mdRegex = /\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/gi;
+  let m;
+  while ((m = schemeRegex.exec(clean))) urls.push(m[1]);
+  while ((m = mdRegex.exec(clean))) urls.push(m[1]);
+
+  const bareRegex = /\b(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^\s]*)?)/gi;
+  while ((m = bareRegex.exec(clean))) {
+    const candidate = m[0];
+    if (!/^https?:\/\//i.test(candidate) && /[a-z]/i.test(candidate)) {
+      const hasKnownTld = /\.(com|net|org|link|xyz|top|info|io|me|br|co|app|site|online|club|ru|cn|ly|gd|tk|ml|ga|cf|gq)(\/|$|\?)/i.test(candidate);
+      if (hasKnownTld) urls.push(`http://${candidate}`);
+    }
+  }
 
   for (const url of urls) {
     try {
       const hostname = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+
       if (hostname.includes('xn--')) {
         return { isSuspicious: true, reason: 'punycode', matched: url };
       }
-      if (config.BLOCKED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
+
+      if (hostMatches(hostname, config.BLOCKED_DOMAINS)) {
         return { isSuspicious: true, reason: 'encurtador', matched: url };
       }
-      if (config.ALLOWED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) continue;
+
+      if (hostMatches(hostname, config.ALLOWED_DOMAINS)) continue;
+
       return { isSuspicious: true, reason: 'dominio_nao_permitido', matched: url };
     } catch {}
   }
+
   return { isSuspicious: false };
 }
 
@@ -155,6 +199,25 @@ async function findBotParticipantInMeta(sock, meta) {
   });
 }
 
+function findParticipantInMeta(meta, sock, jid, altJid) {
+  if (!meta || !Array.isArray(meta.participants)) return null;
+  const targets = [jid, altJid].filter(Boolean).map(normalizeJid);
+  const targetDigits = targets.flatMap(t => [t.split('@')[0], digitsOnly(t)]).filter(Boolean);
+
+  for (const p of meta.participants) {
+    const pId = normalizeJid(p.id);
+    const pLid = p.lid ? normalizeJid(p.lid) : '';
+    const pPhone = p.phoneNumber ? normalizeJid(p.phoneNumber) : '';
+    const pDigits = [digitsOnly(p.id), digitsOnly(p.phoneNumber || ''), digitsOnly(p.lid || '')].filter(Boolean);
+
+    if (targets.includes(pId)) return { ...p, name: p.notify || p.name || null };
+    if (pLid && targets.includes(pLid)) return { ...p, name: p.notify || p.name || null };
+    if (pPhone && targets.includes(pPhone)) return { ...p, name: p.notify || p.name || null };
+    if (targetDigits.some(d => pDigits.includes(d))) return { ...p, name: p.notify || p.name || null };
+  }
+  return null;
+}
+
 async function isBotAdminInGroup(sock, groupJid) {
   try {
     const meta = await sock.groupMetadata(groupJid);
@@ -165,8 +228,11 @@ async function isBotAdminInGroup(sock, groupJid) {
   }
 }
 
-function digitsOnly(s) {
-  return String(s || '').replace(/\D/g, '');
+function digitsMatch(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 8 && b.length >= 8) return a.endsWith(b) || b.endsWith(a);
+  return false;
 }
 
 async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
@@ -176,13 +242,14 @@ async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
     phoneNumber: p.phoneNumber || null,
     lid: p.lid || null,
     admin: p.admin || null,
+    name: p.notify || p.name || null,
     raw: p
   }));
 
   const ci =
-    msg.message?.extendedTextMessage?.contextInfo ||
-    msg.message?.imageMessage?.contextInfo ||
-    msg.message?.videoMessage?.contextInfo ||
+    msg?.message?.extendedTextMessage?.contextInfo ||
+    msg?.message?.imageMessage?.contextInfo ||
+    msg?.message?.videoMessage?.contextInfo ||
     {};
 
   const candidates = [];
@@ -207,13 +274,12 @@ async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
       const pIdNorm = normalizeJid(p.id);
       const pLidNorm = p.lid ? normalizeJid(p.lid) : '';
       const pPhoneNorm = p.phoneNumber ? normalizeJid(p.phoneNumber) : '';
-      const pDigits = digitsOnly(p.phoneNumber || p.id);
-      const pIdDigits = digitsOnly(p.id);
+      const pDigits = [digitsOnly(p.phoneNumber || ''), digitsOnly(p.id), digitsOnly(p.lid || '')].filter(Boolean);
 
       if (pIdNorm === candNorm) return p;
       if (pLidNorm && pLidNorm === candNorm) return p;
       if (pPhoneNorm && pPhoneNorm === candNorm) return p;
-      if (candDigits && (pDigits === candDigits || pIdDigits === candDigits)) return p;
+      if (candDigits && pDigits.some(d => digitsMatch(d, candDigits))) return p;
     }
 
     if (candNorm.endsWith('@lid')) {
@@ -224,9 +290,8 @@ async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
         for (const pn of [pn1, pn2].filter(Boolean)) {
           const pnDigits = digitsOnly(pn);
           for (const p of participants) {
-            if (digitsOnly(p.phoneNumber || p.id) === pnDigits || digitsOnly(p.id) === pnDigits) {
-              return p;
-            }
+            const pDigits = [digitsOnly(p.phoneNumber || ''), digitsOnly(p.id), digitsOnly(p.lid || '')].filter(Boolean);
+            if (pDigits.some(d => digitsMatch(d, pnDigits))) return { ...p, phoneNumber: p.phoneNumber || pn };
           }
         }
       } catch {}
@@ -250,14 +315,17 @@ async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
 module.exports = {
   normalizeJid,
   getPhoneNumber,
+  digitsOnly,
   resolveSenderNumber,
   isOwnerSync,
   isOwnerAsync,
   isBotSync,
   sanitizeText,
+  normalizeHomoglyphs,
   deobfuscateForLinkCheck,
   checkLink,
   findBotParticipantInMeta,
+  findParticipantInMeta,
   isBotAdminInGroup,
   resolveTargetParticipant
 };
