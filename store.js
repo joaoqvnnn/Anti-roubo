@@ -25,14 +25,8 @@ let incidents = loadJson(INCIDENTS_FILE, []);
 let snapshots = loadJson(SNAPSHOT_FILE, {});
 let guarded = loadJson(GUARDED_FILE, { groups: {}, lastBound: null });
 
-// ===== Incidentes =====
 function addIncident(type, details = {}) {
-  const incident = {
-    id: Date.now(),
-    timestamp: new Date().toISOString(),
-    type,
-    ...details
-  };
+  const incident = { id: Date.now(), timestamp: new Date().toISOString(), type, ...details };
   incidents.push(incident);
   if (incidents.length > 1000) incidents = incidents.slice(-1000);
   saveJson(INCIDENTS_FILE, incidents);
@@ -41,7 +35,6 @@ function addIncident(type, details = {}) {
 function getIncidents() { return incidents; }
 function getIncidentCount() { return incidents.length; }
 
-// ===== Snapshots =====
 function saveSnapshot(groupJid, participants = []) {
   snapshots[groupJid] = {
     timestamp: new Date().toISOString(),
@@ -55,7 +48,6 @@ function saveSnapshot(groupJid, participants = []) {
 }
 function getSnapshot(groupJid) { return snapshots[groupJid] || null; }
 
-// ===== Grupos protegidos e estado por grupo =====
 if (!guarded.groups) guarded.groups = {};
 
 function ensureGroupState(groupJid) {
@@ -66,8 +58,7 @@ function ensureGroupState(groupJid) {
       emergency: false,
       emergencyReason: '',
       emergencyAt: null,
-      botIsAdmin: null,
-      botPermissionLostNotified: false
+      botIsAdmin: null
     };
   }
   return guarded.groups[groupJid];
@@ -86,9 +77,7 @@ function isGroupGuarded(groupJid) {
   return Boolean(guarded.groups[groupJid]?.guarded);
 }
 
-function getGroupState(groupJid) {
-  return guarded.groups[groupJid] || null;
-}
+function getGroupState(groupJid) { return guarded.groups[groupJid] || null; }
 
 function updateGroupState(groupJid, patch) {
   const st = ensureGroupState(groupJid);
@@ -100,10 +89,7 @@ function updateGroupState(groupJid, patch) {
 function getGuardedGroups() {
   return Object.keys(guarded.groups).filter(g => guarded.groups[g]?.guarded);
 }
-
-function getBoundGroup() {
-  return guarded.lastBound || null;
-}
+function getBoundGroup() { return guarded.lastBound || null; }
 
 function setEmergency(groupJid, reason) {
   if (!groupJid) return;
@@ -113,29 +99,18 @@ function setEmergency(groupJid, reason) {
     emergencyAt: new Date().toISOString()
   });
 }
-
 function clearEmergency(groupJid) {
   if (!groupJid) return;
   updateGroupState(groupJid, { emergency: false, emergencyReason: '', emergencyAt: null });
 }
-
 function isEmergency(groupJid) {
   return Boolean(groupJid && guarded.groups[groupJid]?.emergency);
 }
 
 module.exports = {
-  addIncident,
-  getIncidents,
-  getIncidentCount,
-  saveSnapshot,
-  getSnapshot,
-  bindGroup,
-  isGroupGuarded,
-  getGroupState,
-  updateGroupState,
-  getGuardedGroups,
-  getBoundGroup,
-  setEmergency,
-  clearEmergency,
-  isEmergency
+  addIncident, getIncidents, getIncidentCount,
+  saveSnapshot, getSnapshot,
+  bindGroup, isGroupGuarded, getGroupState, updateGroupState,
+  getGuardedGroups, getBoundGroup,
+  setEmergency, clearEmergency, isEmergency
 };
