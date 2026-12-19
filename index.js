@@ -1,4 +1,4 @@
-// index.js — Anti-Roubo Bot / Fera Bot (completo, corrigido e integrado ao telegram.js)
+// index.js — Anti-Roubo Bot / Fera Bot v9.8.3 (completo e integrado ao telegram.js)
 require('dotenv').config();
 
 const makeWASocket = require('@whiskeysockets/baileys').default;
@@ -37,7 +37,7 @@ const CONFIG = {
   DATA_DIR: process.env.DATA_DIR || './data',
   PORT: process.env.PORT || 3000,
   BOT_NAME: 'Anti-Roubo Bot',
-  VERSION: '9.8.2',
+  VERSION: '9.8.3',
   DEFAULT_PREFIX: '/',
   OWNER_DISPLAY: process.env.OWNER_NUMBER ? `+${process.env.OWNER_NUMBER.replace(/\D/g, '')}` : 'Dono',
   ALLOWED_DOMAINS: [
@@ -704,6 +704,7 @@ async function sendSectionDetails(sock, groupJid, kind, sectionName, actorJid, m
         `┃ ❌ Remover: \`${prefix}tirar\``,
         `┃ ⚠️ Advertir: \`${prefix}adv motivo\``,
         `┃ 🧹 Limpar advertências: \`${prefix}limpar-adv\``,
+        `┃ ✅ Aceitar todas solicitações: \`${prefix}aceitar\``,
         `┃ 📢 Marcar todos: \`${prefix}hidetag texto\``,
         `┃ 💣 Expulsar todos: \`${prefix}kickall\` (ou \`${prefix}tirar-todos\`)`,
         `┃ 🔗 Link do grupo: \`${prefix}link-grupo\``, '',
@@ -826,6 +827,7 @@ async function sendSectionDetails(sock, groupJid, kind, sectionName, actorJid, m
         `┃ 🎨 Figurinhas: \`${prefix}sticker\`, \`${prefix}toimg\`, \`${prefix}brat\`, \`${prefix}attp\`, \`${prefix}rename\`, \`${prefix}figaudio\``,
         `┃ 💤 Ausência: \`${prefix}ausentar motivo\`, \`${prefix}voltei\``,
         `┃ ⚡ Autopromoção: \`${prefix}seradm\` (se o bot for admin)`,
+        `┃ ✅ Aceitar solicitações: \`${prefix}aceitar\` (admin)`,
         `┃ 📊 Status: \`${prefix}ping\``, '',
         backText
       ].join('\n'),
@@ -1733,6 +1735,7 @@ async function handleCommand(ctx) {
   const adminCommands = [
     'admin', 'promover', 'rebaixar', 'rebeixar', 'tirar', 'remover', 'ban', 'bam',
     'kickall', 'tirar-todos', 'limpar-todos', 'nuke',
+    'aceitar', 'aceitar-todos', 'aprovar', 'aprovar-todos', 'aceitar-tudo',
     'adv', 'advertencia', 'ver-adv', 'limpar-adv', 'abrir', 'fechar', 'hidetag',
     'link-grupo', 'welcome', 'exit', 'setwelcome', 'legendabv', 'add-img-welcome',
     'antilink', 'antistatus', 'antispam', 'antinuke', 'antigolpe', 'antitrava',
@@ -1743,6 +1746,75 @@ async function handleCommand(ctx) {
 
   if (!senderIsAdmin && !senderIsOwner) {
     await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para executar comandos administrativos.' }, { quoted: msg });
+    return true;
+  }
+
+  // ===== ACEITAR TODAS AS SOLICITAÇÕES PENDENTES =====
+  if (['aceitar', 'aceitar-todos', 'aprovar', 'aprovar-todos', 'aceitar-tudo'].includes(cmd)) {
+    if (!botAdminNow) {
+      await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser administrador do grupo para aceitar solicitações.' }, { quoted: msg });
+      return true;
+    }
+    if (typeof sock.groupRequestParticipantsList !== 'function' || typeof sock.groupRequestParticipantsUpdate !== 'function') {
+      await sock.sendMessage(groupJid, { text: '❌ Sua versão do Baileys não suporta aprovação de solicitações.' }, { quoted: msg });
+      return true;
+    }
+
+    try {
+      const pending = await sock.groupRequestParticipantsList(groupJid);
+      if (!pending || !pending.length) {
+        await sock.sendMessage(groupJid, { text: '📭 Nenhuma solicitação de entrada pendente neste grupo.' }, { quoted: msg });
+        return true;
+      }
+
+      const pendingJids = pending
+        .map(r => (typeof r === 'string' ? normalizeJid(r) : normalizeJid(r.jid || r.id || r.phoneNumber || '')))
+        .filter(Boolean);
+
+      const uniqueJids = [...new Set(pendingJids)];
+      if (!uniqueJids.length) {
+        await sock.sendMessage(groupJid, { text: '📭 Nenhuma solicitação válida encontrada.' }, { quoted: msg });
+        return true;
+      }
+
+      await sock.sendMessage(groupJid, {
+        text: `✅ *Aprovando solicitações...*\n\n📥 Total pendente: ${uniqueJids.length}\n⏳ Processando em lotes...`
+      }, { quoted: msg });
+
+      let approved = 0;
+      let failed = 0;
+      const chunkSize = 10;
+
+      for (let i = 0; i < uniqueJids.length; i += chunkSize) {
+        const chunk = uniqueJids.slice(i, i + chunkSize);
+        try {
+          await sock.groupRequestParticipantsUpdate(groupJid, chunk, 'approve');
+          approved += chunk.length;
+        } catch (e) {
+          failed += chunk.length;
+          logger.warn(`Falha ao aprovar lote: ${e.message}`);
+        }
+        if (i + chunkSize < uniqueJids.length) await delay(1000);
+      }
+
+      addIncident('APPROVE_ALL_REQUESTS', {
+        groupJid,
+        author: participant,
+        approved,
+        failed,
+        total: uniqueJids.length,
+      });
+      telegram.notifyOwner(
+        `✅ *Solicitações aprovadas* no grupo ${group.name || groupJid}\nAprovados: ${approved}\nFalhas: ${failed}`
+      );
+
+      await sock.sendMessage(groupJid, {
+        text: `✅ *Solicitações processadas!*\n\n➖ Aprovados: ${approved}\n⚠️ Falhas: ${failed}\n📥 Total: ${uniqueJids.length}`
+      }, { quoted: msg });
+    } catch (e) {
+      logger.warn('Erro ao aceitar solicitações:', e.message);
+      await sock.sendMessage(groupJid, { text: `❌ Falha ao buscar/aceitar solicitações: ${e.message}` }, { quoted: msg });
+    }
     return true;
   }
 
