@@ -1,4 +1,4 @@
-// index.js — Bot Anti-Roubo / Fera Bot (completo e autônomo)
+// index.js — Anti-Roubo Bot / Fera Bot (completo, corrigido e autônomo)
 require('dotenv').config();
 
 const makeWASocket = require('@whiskeysockets/baileys').default;
@@ -19,11 +19,13 @@ const http = require('http');
 const TelegramBot = require('node-telegram-bot-api');
 
 let sharp = null;
-try { sharp = require('sharp'); } catch (e) { console.error('⚠️ sharp não instalado. Figurinhas/brat podem falhar.'); }
+try { sharp = require('sharp'); } catch (e) { console.error('⚠️ sharp não instalado.'); }
 
 const logger = pino({ level: 'info' });
 
 // ===================== CONFIG =====================
+const GROUP_LINK = 'https://chat.whatsapp.com/BkoXo4J8sL1Ka4j34hHKIg?s=cl&p=i&iam=2';
+
 const CONFIG = {
   PAIRING_NUMBER: (process.env.PAIRING_NUMBER || '').replace(/\D/g, ''),
   OWNER_NUMBER: (process.env.OWNER_NUMBER || '').replace(/\D/g, ''),
@@ -59,18 +61,18 @@ if (!fs.existsSync(CONFIG.AUTH_DIR)) fs.mkdirSync(CONFIG.AUTH_DIR, { recursive: 
 // ===================== STATE PERSISTENTE =====================
 const STATE_FILE = path.join(CONFIG.DATA_DIR, 'bot_state.json');
 const DEFAULT_STATE = {
-  groups: {},        // groupJid -> { guarded, boundAt, emergency, emergencyReason, botIsAdmin, settings, advs, blacklist, history }
-  absences: {},      // groupJid -> { userJid: { reason, since } }
-  warnings: {},      // userJid -> { count, blocked, lastTs, lastText }
-  incidents: [],     // últimos incidentes
+  groups: {},
+  absences: {},
+  warnings: {},
+  incidents: [],
 };
 
-let state = DEFAULT_STATE;
+let state = JSON.parse(JSON.stringify(DEFAULT_STATE));
 try {
   if (fs.existsSync(STATE_FILE)) {
     state = { ...DEFAULT_STATE, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) };
   }
-} catch { state = DEFAULT_STATE; }
+} catch { state = JSON.parse(JSON.stringify(DEFAULT_STATE)); }
 
 function saveState() {
   try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); } catch (e) { logger.warn('saveState:', e.message); }
@@ -87,25 +89,23 @@ function getGroup(groupJid) {
       settings: {
         prefix: CONFIG.DEFAULT_PREFIX,
         welcome: true,
-        welcomeText: 'Bem-vindo(a) ao grupo, @user! 💚\nUse o prefixo / para ver o menu de membro.',
+        welcomeText: 'Seja muito bem-vindo(a), @user! 💚\nUse o prefixo / para abrir o menu.',
         welcomeImg: null,
-        exitMsg: '@user saiu do grupo.',
         exit: true,
+        exitMsg: '@user saiu do grupo.',
         antiLink: true,
         antiLinkInvisible: true,
         antiStatus: true,
         antiStatusInvisible: true,
         antiSpam: true,
-        antiFloodLinks: true,
         antiNuke: true,
         antiGolpe: true,
-        ownerProtect: true,
         antiTrava: true,
-        maxWarnBeforeBlock: 3,
+        ownerProtect: true,
+        onlyAdmin: false,
       },
       advs: {},
       blacklist: [],
-      history: [],
     };
   }
   return state.groups[groupJid];
@@ -117,16 +117,214 @@ function addIncident(type, details = {}) {
   saveState();
 }
 
-// ===================== HELPERS =====================
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+// ===================== HELPERS DE ID / JID =====================
 function normalizeJid(jid) {
   if (!jid) return '';
   const s = String(jid).trim();
+  if (!s) return '';
   if (!s.includes('@')) return `${s.split(':')[0]}@s.whatsapp.net`;
   const [u, d] = s.split('@');
   return `${u.split(':')[0]}@${d}`;
 }
-function digitsOnly(s) { return String(s || '').replace(/\D/g, ''); }
+
+function digitsOnly(v) {
+  return String(v || '').replace(/\D/g, '');
+}
+
+function getAllIdsOfParticipant(p) {
+  if (!p) return [];
+  if (typeof p === 'string') return [normalizeJid(p)].filter(Boolean);
+  const out = [];
+  for (const v of [p.id, p.jid, p.phoneNumber, p.lid, p.participant, p.participantAlt, p.participantPn]) {
+    if (v) {
+      const n = normalizeJid(v);
+      if (n && !out.includes(n)) out.push(n);
+    }
+  }
+  return out;
+}
+
+function getAllDigitsOfParticipant(p) {
+  return getAllIdsOfParticipant(p)
+    .map(digitsOnly)
+    .filter(d => d && d.length >= 7);
+}
+
+function participantMatches(p, ...candidates) {
+  const pIds = getAllIdsOfParticipant(p);
+  const pDigs = getAllDigitsOfParticipant(p);
+  for (const cand of candidates.flat()) {
+    if (!cand) continue;
+    const cn = normalizeJid(cand);
+    if (cn && pIds.includes(cn)) return true;
+    const cd = digitsOnly(cand);
+    if (cd && cd.length >= 7) {
+      if (pDigs.some(pd => pd === cd || (pd.length >= 8 && cd.length >= 8 && (pd.endsWith(cd) || cd.endsWith(pd))))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isOwnerJid(jid, sock) {
+  if (!jid) return false;
+  const ownerD = digitsOnly(CONFIG.OWNER_NUMBER);
+  const d = digitsOnly(jid);
+  if (ownerD && d && (d === ownerD || d.endsWith(ownerD) || ownerD.endsWith(d))) return true;
+
+  const ownIds = [
+    sock?.user?.id,
+    sock?.user?.lid,
+    sock?.authState?.creds?.me?.id,
+    sock?.authState?.creds?.me?.lid,
+  ].filter(Boolean).map(normalizeJid);
+
+  if (ownIds.includes(normalizeJid(jid))) return true;
+  return false;
+}
+
+async function resolveLidToPn(jid, sock) {
+  const n = normalizeJid(jid);
+  if (!n.endsWith('@lid')) return null;
+  try {
+    const repo = sock?.signalRepository?.lidMapping;
+    if (!repo?.getPNForLID) return null;
+    const pn1 = await repo.getPNForLID(n);
+    if (pn1) return normalizeJid(pn1);
+    const pn2 = await repo.getPNForLID(n.split('@')[0]);
+    if (pn2) return normalizeJid(pn2);
+  } catch {}
+  return null;
+}
+
+async function isOwnerAsync(jid, altJid, sock) {
+  if (isOwnerJid(jid, sock) || (altJid && isOwnerJid(altJid, sock))) return true;
+  for (const c of [jid, altJid].filter(Boolean)) {
+    const pn = await resolveLidToPn(c, sock);
+    if (pn && isOwnerJid(pn, sock)) return true;
+  }
+  return false;
+}
+
+function isBotJid(jid, sock) {
+  if (!jid) return false;
+  const n = normalizeJid(jid);
+  const ownIds = [
+    sock?.user?.id,
+    sock?.user?.lid,
+    sock?.authState?.creds?.me?.id,
+    sock?.authState?.creds?.me?.lid,
+  ].filter(Boolean).map(normalizeJid);
+  return ownIds.includes(n);
+}
+
+// ===================== ADMIN / BOT ADMIN FIX =====================
+async function isBotAdminInGroup(sock, groupJid, meta = null) {
+  try {
+    if (!meta) meta = await sock.groupMetadata(groupJid);
+    const botCandidates = [
+      sock?.user?.id,
+      sock?.user?.lid,
+      sock?.authState?.creds?.me?.id,
+      sock?.authState?.creds?.me?.lid,
+      digitsOnly(sock?.user?.id),
+      digitsOnly(sock?.user?.lid),
+    ].filter(Boolean);
+
+    for (const p of meta.participants || []) {
+      if (participantMatches(p, botCandidates)) {
+        const isAdm = p.admin === 'admin' || p.admin === 'superadmin';
+        if (isAdm) return true;
+      }
+    }
+
+    // Fallback: se o bot for criador/dono do grupo
+    const ownerJid = meta.owner || meta.subjectOwner;
+    if (ownerJid && participantMatches({ id: ownerJid }, botCandidates)) return true;
+    return false;
+  } catch (e) {
+    logger.warn('isBotAdminInGroup:', e.message);
+    return false;
+  }
+}
+
+async function isUserAdminInGroup(sock, groupJid, jid, altJid = null, meta = null) {
+  try {
+    if (!meta) meta = await sock.groupMetadata(groupJid);
+    for (const p of meta.participants || []) {
+      if (participantMatches(p, jid, altJid)) {
+        return p.admin === 'admin' || p.admin === 'superadmin';
+      }
+    }
+    return false;
+  } catch { return false; }
+}
+
+async function findTargetParticipant(sock, groupJid, msg, argsText = '', meta = null) {
+  try {
+    if (!meta) meta = await sock.groupMetadata(groupJid);
+  } catch { return null; }
+
+  const ci = getContextInfo(msg);
+  const candidates = [];
+  if (ci.participant) candidates.push(ci.participant);
+  if (ci.participantAlt) candidates.push(ci.participantAlt);
+  if (ci.participantPn) candidates.push(ci.participantPn);
+  if (Array.isArray(ci.mentionedJid)) candidates.push(...ci.mentionedJid);
+
+  const text = (argsText || extractText(msg) || '').trim();
+  const numMatch = text.match(/\b\d{8,15}\b/);
+  if (numMatch) candidates.push(numMatch[0]);
+  const atMatch = text.match(/@(\d{8,15})/);
+  if (atMatch) candidates.push(atMatch[1]);
+
+  const participants = (meta.participants || []).map(p => ({
+    id: p.id,
+    phoneNumber: p.phoneNumber || null,
+    lid: p.lid || null,
+    admin: p.admin || null,
+    notify: p.notify || p.name || null,
+  }));
+
+  for (const cand of candidates) {
+    for (const p of participants) {
+      if (participantMatches(p, cand)) {
+        return { ...p, mention: formatMentionObj(p) };
+      }
+    }
+    const pn = await resolveLidToPn(cand, sock);
+    if (pn) {
+      for (const p of participants) {
+        if (participantMatches(p, pn)) {
+          return { ...p, phoneNumber: p.phoneNumber || pn, mention: formatMentionObj({ ...p, phoneNumber: p.phoneNumber || pn }) };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function updateParticipantsSafe(sock, groupJid, target, action) {
+  const idsToTry = [];
+  for (const v of [target.id, target.phoneNumber, target.lid]) {
+    if (v) {
+      const n = normalizeJid(v);
+      if (n && !idsToTry.includes(n)) idsToTry.push(n);
+    }
+  }
+  for (const jid of idsToTry) {
+    try {
+      await sock.groupParticipantsUpdate(groupJid, [jid], action);
+      return true;
+    } catch (e) {
+      logger.warn(`Tentativa ${action} com ${jid} falhou: ${e.message}`);
+    }
+  }
+  return false;
+}
+
+// ===================== EXTRAÇÃO DE MENSAGEM =====================
 function unwrapMessage(m) {
   let cur = m;
   for (let i = 0; i < 8 && cur; i++) {
@@ -139,13 +337,20 @@ function unwrapMessage(m) {
   }
   return cur;
 }
+
 function getContextInfo(msg) {
   const m = unwrapMessage(msg?.message) || {};
-  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo ||
-    m.audioMessage?.contextInfo || m.documentMessage?.contextInfo || m.stickerMessage?.contextInfo ||
-    m.buttonsResponseMessage?.contextInfo || m.listResponseMessage?.contextInfo ||
+  return m.extendedTextMessage?.contextInfo ||
+    m.imageMessage?.contextInfo ||
+    m.videoMessage?.contextInfo ||
+    m.audioMessage?.contextInfo ||
+    m.documentMessage?.contextInfo ||
+    m.stickerMessage?.contextInfo ||
+    m.buttonsResponseMessage?.contextInfo ||
+    m.listResponseMessage?.contextInfo ||
     m.templateButtonReplyMessage?.contextInfo || {};
 }
+
 function extractText(msg) {
   const m = unwrapMessage(msg?.message);
   if (!m) return '';
@@ -159,149 +364,76 @@ function extractText(msg) {
   push(m.buttonsResponseMessage?.selectedDisplayText);
   push(m.listResponseMessage?.title);
   push(m.templateButtonReplyMessage?.selectedDisplayText);
-  if (m.buttonsResponseMessage?.selectedButtonId) parts.push(m.buttonsResponseMessage.selectedButtonId);
-  if (m.listResponseMessage?.singleSelectReply?.selectedRowId) parts.push(m.listResponseMessage.singleSelectReply.selectedRowId);
   return [...new Set(parts)].join('\n');
 }
-function isOwnerJid(jid, sock) {
-  if (!jid) return false;
-  const d = digitsOnly(jid);
-  const ownerD = CONFIG.OWNER_NUMBER;
-  if (ownerD && (d === ownerD || digitsOnly(jid.split('@')[0]) === ownerD)) return true;
-  if (sock?.user?.id && normalizeJid(jid) === normalizeJid(sock.user.id)) return true;
-  if (sock?.user?.lid && normalizeJid(jid) === normalizeJid(sock.user.lid)) return true;
-  if (CONFIG.PAIRING_NUMBER && CONFIG.OWNER_NUMBER && CONFIG.PAIRING_NUMBER === CONFIG.OWNER_NUMBER) {
-    if (sock?.user?.id && digitsOnly(jid).endsWith(digitsOnly(sock.user.id))) return true;
-  }
-  return false;
-}
-function isBotJid(jid, sock) {
-  if (!jid) return false;
-  const n = normalizeJid(jid);
-  return n === normalizeJid(sock?.user?.id) || n === normalizeJid(sock?.user?.lid);
-}
-function getMentionFromParticipant(p) {
-  if (!p) return { text: '@participante', jid: null };
-  const cands = [];
-  if (p.phoneNumber) cands.push(normalizeJid(p.phoneNumber));
-  if (p.id) cands.push(normalizeJid(p.id));
-  if (p.lid) cands.push(normalizeJid(p.lid));
-  const jid = cands.find(j => j.endsWith('@s.whatsapp.net')) || cands[0];
-  if (!jid) return { text: '@participante', jid: null };
-  const num = jid.split('@')[0];
-  return { text: `@${num}`, jid, num };
-}
-function getTargetParticipant(msg, meta, sock) {
-  const ci = getContextInfo(msg);
-  const rawCandidates = [];
-  if (ci.participant) rawCandidates.push(ci.participant);
-  if (ci.participantAlt) rawCandidates.push(ci.participantAlt);
-  if (Array.isArray(ci.mentionedJid)) rawCandidates.push(...ci.mentionedJid);
-  // Also number in text
-  const text = extractText(msg);
-  const numMatch = text.match(/\b\d{8,15}\b/);
-  if (numMatch) rawCandidates.push(numMatch[0]);
 
-  const participants = (meta?.participants || []).map(p => ({
-    id: p.id, phoneNumber: p.phoneNumber || null, lid: p.lid || null,
-    admin: p.admin || null, notify: p.notify || p.name || null,
-  }));
-
-  for (const cand of rawCandidates) {
-    const cNorm = normalizeJid(cand);
-    const cDig = digitsOnly(cand);
-    for (const p of participants) {
-      const pIds = [normalizeJid(p.id), p.phoneNumber ? normalizeJid(p.phoneNumber) : '', p.lid ? normalizeJid(p.lid) : ''].filter(Boolean);
-      const pDigs = [digitsOnly(p.id), digitsOnly(p.phoneNumber || ''), digitsOnly(p.lid || '')].filter(Boolean);
-      if (pIds.includes(cNorm) || (cDig.length >= 8 && pDigs.some(d => d === cDig || d.endsWith(cDig) || cDig.endsWith(d)))) {
-        return { ...p, mention: getMentionFromParticipant(p) };
-      }
-    }
+function formatMentionObj(p) {
+  if (!p) return { text: '@participante', jid: null, digits: '' };
+  if (typeof p === 'string') {
+    const j = normalizeJid(p);
+    const d = digitsOnly(j);
+    return { text: `@${d}`, jid: j, digits: d };
   }
-  return null;
-}
-async function isAdminInGroup(sock, groupJid, jid, meta = null) {
-  if (!meta) { try { meta = await sock.groupMetadata(groupJid); } catch { return false; } }
-  const targetDigits = digitsOnly(jid);
-  for (const p of meta.participants || []) {
-    const ids = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(normalizeJid);
-    const digs = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(digitsOnly);
-    if (ids.includes(normalizeJid(jid)) || (targetDigits && digs.some(d => d === targetDigits || d.endsWith(targetDigits)))) {
-      return p.admin === 'admin' || p.admin === 'superadmin';
-    }
-  }
-  return false;
-}
-async function isBotAdminInGroup(sock, groupJid, meta = null) {
-  if (!meta) { try { meta = await sock.groupMetadata(groupJid); } catch { return false; } }
-  const botNum = digitsOnly(sock.user?.id || '');
-  const botLid = digitsOnly(sock.user?.lid || '');
-  for (const p of meta.participants || []) {
-    const digs = [digitsOnly(p.id), digitsOnly(p.phoneNumber || ''), digitsOnly(p.lid || '')].filter(Boolean);
-    if (digs.includes(botNum) || (botLid && digs.includes(botLid))) {
-      return p.admin === 'admin' || p.admin === 'superadmin';
-    }
-  }
-  return false;
-}
-async function safeGroupUpdate(sock, groupJid, jids, action) {
-  try { await sock.groupParticipantsUpdate(groupJid, jids, action); return true; } catch (e) { logger.warn(`Falha ${action} ${jids}: ${e.message}`); return false; }
-}
-async function safeDeleteMsg(sock, groupJid, msg) {
-  try {
-    await sock.sendMessage(groupJid, {
-      delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant }
-    });
-    return true;
-  } catch { return false; }
+  const cands = [p.phoneNumber, p.id, p.lid].filter(Boolean).map(normalizeJid);
+  const jid = cands.find(j => j.endsWith('@s.whatsapp.net')) || cands[0] || null;
+  const digits = jid ? digitsOnly(jid) : '';
+  return { text: digits ? `@${digits}` : '@participante', jid, digits };
 }
 
-// ===================== LINKS / SANITIZAÇÃO =====================
+// ===================== LINKS INVISÍVEIS =====================
 function sanitizeInvisible(s) {
   return String(s || '')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD\u034F\u061C\u180E\u3164\uFFA0]/g, '')
     .normalize('NFKC');
 }
+
 function normalizeHomoglyphs(s) {
-  return s.replace(/[аα]/g, 'a').replace(/[еε]/g, 'e').replace(/[оο]/g, 'o').replace(/[рρ]/g, 'p')
+  return s
+    .replace(/[аα]/g, 'a').replace(/[еε]/g, 'e').replace(/[оο]/g, 'o').replace(/[рρ]/g, 'p')
     .replace(/[сϲ]/g, 'c').replace(/[уυ]/g, 'y').replace(/[хχ]/g, 'x').replace(/[іι]/g, 'i')
     .replace(/[ј]/g, 'j').replace(/[ѕ]/g, 's').replace(/[。｡․∙⋅•]/g, '.');
 }
+
 function deobfuscateLink(raw) {
   let s = sanitizeInvisible(raw);
   s = normalizeHomoglyphs(s);
-  s = s.replace(/\s*\[\s*\.\s*\]\s*/g, '.')
-       .replace(/\s*\(\s*\.\s*\)\s*/g, '.')
-       .replace(/\s*\{\s*\.\s*\}\s*/g, '.')
-       .replace(/\s+dot\s+/gi, '.')
-       .replace(/\bhxxp(s?)\b/gi, 'http$1')
-       .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\/?/gi, m => m.replace(/\s+/g, ''));
+  s = s
+    .replace(/\s*\[\s*\.\s*\]\s*/g, '.')
+    .replace(/\s*\(\s*\.\s*\)\s*/g, '.')
+    .replace(/\s*\{\s*\.\s*\}\s*/g, '.')
+    .replace(/\s+dot\s+/gi, '.')
+    .replace(/\bhxxp(s?)\b/gi, 'http$1')
+    .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\/?/gi, m => m.replace(/\s+/g, ''));
   return s;
 }
+
 function checkSuspiciousLink(rawText) {
   const raw = String(rawText || '');
-  if (!raw) return { suspicious: false };
-  const clean = deobfuscateLink(raw);
+  if (!raw.trim()) return { suspicious: false };
   const invisiblePresent = raw !== sanitizeInvisible(raw);
+  const clean = deobfuscateLink(raw);
 
   for (const pat of CONFIG.BLOCKED_INVITE_PATTERNS) {
     const m = clean.match(pat) || raw.match(pat);
     if (m) return { suspicious: true, reason: 'convite_whatsapp', matched: m[0], invisible: invisiblePresent };
   }
+
   if (/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/\S*)?/i.test(clean)) {
     return { suspicious: true, reason: 'ip_direto', matched: clean.match(/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}\S*/i)[0], invisible: invisiblePresent };
   }
+
   const urls = [];
   const re = /(https?:\/\/[^\s]+)/gi;
   let m;
   while ((m = re.exec(clean))) urls.push(m[1]);
-  // bare domains common TLDs
+
   const bare = /\b(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^\s]*)?)/gi;
   while ((m = bare.exec(clean))) {
     if (/\.(com|net|org|link|xyz|top|info|io|me|br|co|app|site|online|club|ru|cn|ly|gd|tk|ml|ga|cf|gq)(\/|$|\?)/i.test(m[0])) {
       if (!urls.includes(`http://${m[0]}`)) urls.push(`http://${m[0]}`);
     }
   }
+
   for (const u of urls) {
     try {
       const host = new URL(u).hostname.replace(/^www\./, '').toLowerCase();
@@ -311,70 +443,60 @@ function checkSuspiciousLink(rawText) {
       return { suspicious: true, reason: 'dominio_nao_permitido', matched: u, invisible: invisiblePresent };
     } catch {}
   }
-  if (invisiblePresent && /https?|www\.|chat\.whatsapp|bit\.ly|\.com|\.net|\.br/i.test(clean)) {
-    return { suspicious: true, reason: 'link_invisivel', matched: clean.slice(0, 80), invisible: true };
+
+  if (invisiblePresent && /https?|www\.|chat\.whatsapp|wa\.me|bit\.ly|\.com|\.net|\.br/i.test(clean)) {
+    return { suspicious: true, reason: 'link_invisivel', matched: clean.slice(0, 100), invisible: true };
   }
   return { suspicious: false };
 }
 
-// ===================== STICKER HELPERS =====================
-function addStickerExif(webpBuffer, packname, author) {
-  try {
-    const json = {
-      'sticker-pack-id': 'com.anti-roubo.bot',
-      'sticker-pack-name': packname || 'Anti-Roubo Bot',
-      'sticker-pack-publisher': author || 'Fera',
-      emojis: ['💚', '🛡️'],
-    };
-    const jsonBuf = Buffer.from(JSON.stringify(json), 'utf8');
-    const exifAttr = Buffer.from([
-      0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00,
-      0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32LE(jsonBuf.length, 0);
-    const exif = Buffer.concat([exifAttr, lenBuf, jsonBuf]);
-    const chunkHeader = Buffer.from('EXIF');
-    const chunkSize = Buffer.alloc(4);
-    chunkSize.writeUInt32LE(exif.length, 0);
-    const pad = exif.length % 2 ? Buffer.from([0x00]) : Buffer.alloc(0);
-    const chunk = Buffer.concat([chunkHeader, chunkSize, exif, pad]);
-    const newBuf = Buffer.concat([webpBuffer.slice(0, 12), webpBuffer.slice(12), chunk]);
-    newBuf.writeUInt32LE(newBuf.length - 8, 4);
-    return newBuf;
-  } catch { return webpBuffer; }
-}
-
-async function imageBufferToSticker(buf, packname = 'Anti-Roubo Bot', author = 'Fera') {
+// ===================== STICKER / MÍDIA (CORRIGIDO) =====================
+/**
+ * Gera WebP válido 512x512 sem corromper o cabeçalho RIFF/EXIF.
+ * (O código antigo de EXIF corrompia o arquivo e o WhatsApp dizia "não foi possível baixar a figurinha".)
+ */
+async function bufferToSticker(buf) {
   if (!sharp) return buf;
-  const webp = await sharp(buf, { animated: true })
-    .resize(512, 512, { fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 85 })
+  return sharp(buf, { animated: true })
+    .resize({
+      width: 512,
+      height: 512,
+      fit: 'contain',
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+      withoutEnlargement: true,
+    })
+    .webp({ quality: 85, effort: 4 })
     .toBuffer();
-  return addStickerExif(webp, packname, author);
 }
 
-async function makeBratSticker(text, packname = 'Brat', author = 'Anti-Roubo') {
+async function makeBratSticker(text) {
   if (!sharp) throw new Error('sharp não instalado');
   const escaped = String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const words = escaped.split(/\s+/);
   const lines = [];
   let cur = '';
   for (const w of words) {
-    if ((cur + ' ' + w).trim().length > 14) { if (cur.trim()) lines.push(cur.trim()); cur = w; }
-    else cur = (cur + ' ' + w).trim();
+    if ((cur + ' ' + w).trim().length > 14) {
+      if (cur.trim()) lines.push(cur.trim());
+      cur = w;
+    } else {
+      cur = (cur + ' ' + w).trim();
+    }
   }
   if (cur.trim()) lines.push(cur.trim());
-  const fontSize = lines.length > 6 ? 40 : lines.length > 3 ? 56 : 74;
+
+  const fontSize = lines.length > 6 ? 42 : lines.length > 3 ? 58 : 76;
   const lineHeight = fontSize * 1.12;
   const startY = 256 - ((lines.length - 1) * lineHeight) / 2;
-  const tspans = lines.map((l, i) => `<text x="256" y="${startY + i * lineHeight}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="bold" font-size="${fontSize}" fill="#111">${l}</text>`).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="#ffffff"/><g>${tspans}</g></svg>`;
-  const webp = await sharp(Buffer.from(svg)).webp({ quality: 88 }).toBuffer();
-  return addStickerExif(webp, packname, author);
+  const tspans = lines.map((l, i) =>
+    `<text x="256" y="${startY + i * lineHeight}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="bold" font-size="${fontSize}" fill="#111111">${l}</text>`
+  ).join('');
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="#ffffff"/>${tspans}</svg>`;
+  return sharp(Buffer.from(svg)).webp({ quality: 88 }).toBuffer();
 }
 
-async function makeAttpSticker(text, packname = 'ATTP', author = 'Anti-Roubo') {
+async function makeAttpSticker(text) {
   if (!sharp) throw new Error('sharp não instalado');
   const escaped = String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512">
@@ -386,29 +508,46 @@ async function makeAttpSticker(text, packname = 'ATTP', author = 'Anti-Roubo') {
       </linearGradient>
     </defs>
     <rect width="512" height="512" fill="url(#bg)"/>
-    <text x="256" y="270" text-anchor="middle" font-family="Arial, sans-serif" font-weight="bold" font-size="64" fill="#ffffff" stroke="#a6ff00" stroke-width="4">${escaped}</text>
+    <text x="256" y="270" text-anchor="middle" font-family="Arial, sans-serif" font-weight="bold" font-size="64" fill="#ffffff" stroke="#a6ff00" stroke-width="3">${escaped}</text>
   </svg>`;
-  const webp = await sharp(Buffer.from(svg)).webp({ quality: 88 }).toBuffer();
-  return addStickerExif(webp, packname, author);
+  return sharp(Buffer.from(svg)).webp({ quality: 88 }).toBuffer();
 }
 
-function getTargetMediaMessage(msg) {
+function getMediaTarget(msg) {
   const m = unwrapMessage(msg.message);
   if (!m) return null;
-  // direct media
-  if (m.imageMessage || m.videoMessage || m.stickerMessage || m.audioMessage) return msg;
-  // quoted media
+  if (m.imageMessage || m.videoMessage || m.stickerMessage || m.audioMessage) {
+    return { msg, inner: m };
+  }
   const ci = getContextInfo(msg);
   if (ci.quotedMessage) {
-    const quoted = { ...msg, message: ci.quotedMessage };
-    const inner = unwrapMessage(quoted.message);
-    if (inner && (inner.imageMessage || inner.videoMessage || inner.stickerMessage || inner.audioMessage)) return quoted;
+    const qMsg = { ...msg, message: ci.quotedMessage };
+    const qInner = unwrapMessage(qMsg.message);
+    if (qInner && (qInner.imageMessage || qInner.videoMessage || qInner.stickerMessage || qInner.audioMessage)) {
+      return { msg: qMsg, inner: qInner };
+    }
   }
   return null;
 }
 
-// ===================== MENUS =====================
-function formatDateNow() {
+function thumbToBuffer(thumb) {
+  if (!thumb) return null;
+  if (Buffer.isBuffer(thumb)) return thumb;
+  if (thumb instanceof Uint8Array) return Buffer.from(thumb);
+  return null;
+}
+
+async function downloadTarget(target) {
+  if (!target?.msg) return null;
+  try {
+    return await downloadMediaMessage(target.msg, 'buffer', {}, { logger });
+  } catch {
+    return null;
+  }
+}
+
+// ===================== MENUS INTERATIVOS (ENQUETE + BOTÕES) =====================
+function formatNow() {
   const d = new Date();
   const pad = n => String(n).padStart(2, '0');
   return {
@@ -416,141 +555,350 @@ function formatDateNow() {
     time: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
   };
 }
-function buildMenuText(kind, groupJid) {
-  const g = getGroup(groupJid);
-  const { date, time } = formatDateNow();
-  const prefix = g.settings.prefix || '/';
-  const head = kind === 'adm' ? '🛡️ 𝗠𝗘𝗡𝗨 𝗔𝗗𝗠𝗜𝗡 🛡️' : '💚 𝗠𝗘𝗡𝗨 𝗣𝗥𝗜𝗡𝗖𝗜𝗣𝗔𝗟 💚';
-  const lines = [
-    '✦══════════════✦',
-    head,
-    '✦════════════════✦',
-    '',
-    '✧━━━━━━━━━━━━━━━━━✧',
-    `┃ 👋 Bem-vindo! ${CONFIG.BOT_NAME}`,
-    `┃ 📅 Data: ${date}`,
-    `┃ ⏰ Hora: ${time}`,
-    `┃ 🔑 Prefixo: ${prefix}`,
-    `┃ ⚙️  Versão: ${CONFIG.VERSION}`,
-    `┃ 🧑‍💻 Meu dono: ${CONFIG.OWNER_DISPLAY}`,
-    '✧━━━━━━━━━━━━━━━━✧',
-    '',
-  ];
 
-  if (kind === 'adm') {
-    lines.push(
-      '╭━━━〔 🛡️ MODERAÇÃO 〕━━━╮',
-      '┃ • /abrir e /fechar',
-      '┃ • /admin ou /promover @membro',
-      '┃ • /rebaixar ou /rebeixar @membro',
-      '┃ • /tirar ou /remover / /ban',
-      '┃ • /seradm — autopromoção (bot precisa ser admin)',
-      '┃ • /adv @motivo, /ver-adv, /limpar-adv',
-      '┃ • /hidetag, /link-grupo',
-      '╰━━━━━━━━━━━━━━━━━━',
-      '',
-      '╭━━━〔 ⚙️ PROTEÇÕES 〕━━━╮',
-      '┃ • /antilink 1/0 — anti-link comum e invisível',
-      '┃ • /antistatus 1/0 — anti-status no grupo/status',
-      '┃ • /antispam 1/0 — anti-flood/spam',
-      '┃ • /antinuke 1/0 — anti-remoção em massa',
-      '┃ • /antigolpe 1/0 — anti-golpe administrativo',
-      '┃ • /antitrava 1/0 — anti-payload travante',
-      '┃ • /guard GUARD1 — vincular grupo (dono)',
-      '┃ • /status GUARD1 e /config GUARD1',
-      '╰━━━━━━━━━━━━━━━━━━',
-      '',
-      '╭━━━〔 👋 BOAS-VINDAS 〕━━━╮',
-      '┃ • /welcome 1/0',
-      '┃ • /setwelcome texto com @user',
-      '┃ • /add-img-welcome (responder imagem)',
-      '┃ • /legendabv texto',
-      '╰━━━━━━━━━━━━━━━━━━',
-      '',
-      '💚 Vote na enquete abaixo para abrir uma seção.',
-      '⚠️ Apenas administradores podem usar comandos admin.'
-    );
-  } else {
-    lines.push(
-      '╭━━━〔 👤 COMANDOS DE MEMBRO 〕━━━╮',
-      '┃ • /ausentar (motivo) — avisa ausência',
-      '┃ • /voltei — remove ausência',
-      '┃ • /sticker — responder foto/vizu única p/ figurinha',
-      '┃ • /toimg — responder figurinha p/ imagem',
-      '┃ • /brat (texto) — figurinha de texto',
-      '┃ • /rename pacote | autor — renomear figurinha',
-      '┃ • /attp (texto) — figurinha personalizada de texto',
-      '┃ • /figaudio — figurinha + áudio',
-      '┃ • /ping — status do bot',
-      '┃ • /info comando — ajuda',
-      '┃ • /sugestao ou /bug',
-      '┃ • /menumemb — este menu',
-      '┃ • /menuadm — apenas administradores',
-      '╰━━━━━━━━━━━━━━━━━━',
-      '',
-      '╭━━━〔 ⚠️ IMPORTANTE 〕━━━╮',
-      '┃ 💚 Mande UM comando e espere a resposta.',
-      '┃ 🚫 Comandos em sequência/ repetidos podem banir do bot.',
-      '┃ 🛡️ O dono e os administradores são protegidos.',
-      '╰━━━━━━━━━━━━━━━━━━',
-      '',
-      '💚 Vote na enquete abaixo para escolher uma opção.'
-    );
-  }
-  return lines.join('\n');
-}
+const ADMIN_POLL_OPTIONS = [
+  '🛡️ Moderação',
+  '⚙️ Proteções',
+  '👋 Boas-vindas',
+  '📊 Status do Grupo',
+  '🔗 Anti-Link',
+  '🌐 Entrar no Grupo',
+];
 
-// Poll cache in-memory (pollCreationMessageKey id -> { groupJid, kind, message })
+const MEMBER_POLL_OPTIONS = [
+  '🎨 Figurinhas',
+  '💤 Ausentar / Voltei',
+  '📊 Status do Bot',
+  '❓ Ajuda / Comandos',
+  '🌐 Entrar no Grupo',
+];
+
 const pollCache = new Map();
 
-async function sendMenuWithPoll(sock, groupJid, kind, quoted = null) {
-  const text = buildMenuText(kind, groupJid);
-  await sock.sendMessage(groupJid, { text }, quoted ? { quoted } : {});
-  const options = kind === 'adm'
-    ? ['📊 Status do Grupo', '🔗 Anti-Link', '🛡️ Anti-Nuke/Golpe', '⚙️ Boas-vindas', '🔒 Abrir/Fechar Grupo', '📜 Moderação']
-    : ['📋 Menu Membro', '🎨 Figurinhas', '💤 Ausentar', '📊 Status', '❓ Ajuda'];
-  const pollName = kind === 'adm'
-    ? '🛡️ MENU ADMIN — vote para escolher:'
-    : '💚 MENU PRINCIPAL — vote para escolher:';
+function buildMenuHeader(kind, groupJid, meta) {
+  const g = getGroup(groupJid);
+  const { date, time } = formatNow();
+  const prefix = g.settings.prefix || '/';
+  const title = kind === 'adm' ? '🛡️ 𝗠𝗘𝗡𝗨 𝗔𝗗𝗠𝗜𝗡 🛡️' : '💚 𝗠𝗘𝗡𝗨 𝗠𝗘𝗠𝗕𝗥𝗢 💚';
+  const membersCount = meta?.participants?.length || 0;
+  return [
+    '╭━━━〔 ' + title + ' 〕━━━╮',
+    `┃ 👋 ${CONFIG.BOT_NAME}`,
+    `┃ 📅 ${date} • ⏰ ${time}`,
+    `┃ 🔑 Prefixo: ${prefix}`,
+    `┃ 👑 Dono: ${CONFIG.OWNER_DISPLAY}`,
+    `┃ 👥 Membros: ${membersCount}`,
+    '╰━━━━━━━━━━━━━━━━━━',
+    '',
+    kind === 'adm'
+      ? '👇 *Vote na enquete abaixo ou use os botões* para abrir cada seção administrativa.'
+      : '👇 *Vote na enquete abaixo ou use os botões* para acessar os comandos de membro.'
+  ].join('\n');
+}
+
+function buildInteractivePayload(kind) {
+  const options = kind === 'adm' ? ADMIN_POLL_OPTIONS : MEMBER_POLL_OPTIONS;
+  const nativeButtons = [
+    {
+      name: 'cta_url',
+      buttonParamsJson: JSON.stringify({
+        display_text: '🌐 Entrar no Grupo',
+        url: GROUP_LINK,
+        merchant_url: GROUP_LINK,
+      }),
+    },
+    {
+      name: 'quick_reply',
+      buttonParamsJson: JSON.stringify({
+        display_text: options[0],
+        id: `menu:${kind}:0`,
+      }),
+    },
+    {
+      name: 'quick_reply',
+      buttonParamsJson: JSON.stringify({
+        display_text: options[1],
+        id: `menu:${kind}:1`,
+      }),
+    },
+  ];
+
+  return {
+    interactiveMessage: {
+      header: { title: kind === 'adm' ? '🛡️ MENU ADMIN' : '💚 MENU MEMBRO', subtitle: CONFIG.BOT_NAME, hasMediaAttachment: false },
+      body: { text: 'Escolha uma opção abaixo ou vote na enquete.' },
+      footer: { text: '🛡️ Anti-Roubo Bot • ' + CONFIG.VERSION },
+      nativeFlowMessage: {
+        buttons: nativeButtons,
+        messageParamsJson: JSON.stringify({}),
+        messageVersion: 1,
+      },
+    },
+  };
+}
+
+async function sendInteractiveMenu(sock, groupJid, kind = 'memb', meta = null, quoted = null) {
+  if (!meta) { try { meta = await sock.groupMetadata(groupJid); } catch {} }
+  const header = buildMenuHeader(kind, groupJid, meta);
+  const options = kind === 'adm' ? ADMIN_POLL_OPTIONS : MEMBER_POLL_OPTIONS;
+
+  // 1) Cabeçalho curto bonito
+  await sock.sendMessage(groupJid, { text: header }, quoted ? { quoted } : {});
+
+  // 2) Enquete visível para todos
   try {
-    const sent = await sock.sendMessage(groupJid, {
-      poll: { name: pollName, values: options, selectableCount: 1 }
-    }, quoted ? { quoted } : {});
-    if (sent?.key?.id) {
-      pollCache.set(sent.key.id, { groupJid, kind, message: sent.message });
-      if (pollCache.size > 200) {
+    const pollSent = await sock.sendMessage(groupJid, {
+      poll: {
+        name: kind === 'adm' ? '🛡️ Selecione a seção ADMIN:' : '💚 Selecione a seção MEMBRO:',
+        values: options,
+        selectableCount: 1,
+      },
+    });
+    if (pollSent?.key?.id) {
+      pollCache.set(pollSent.key.id, { groupJid, kind, message: pollSent.message });
+      if (pollCache.size > 300) {
         const first = pollCache.keys().next().value;
         pollCache.delete(first);
       }
     }
-    // Also try native buttons for clients supporting interactive messages (transparent)
+  } catch (e) {
+    logger.warn('Enquete falhou:', e.message);
+  }
+
+  // 3) Mensagem interativa com botão de link + quick replies
+  try {
+    await sock.sendMessage(groupJid, buildInteractivePayload(kind));
+  } catch (e) {
+    logger.warn('Interactive buttons falhou:', e.message);
+    // Fallback com botões legados
     try {
       await sock.sendMessage(groupJid, {
-        text: kind === 'adm' ? '🛡️ *Atalhos do Menu Admin:*' : '💚 *Atalhos do Menu Membro:*',
+        text: '🔘 *Atalhos:*',
         footer: CONFIG.BOT_NAME,
-        buttons: options.slice(0, 3).map((opt, i) => ({
-          buttonId: `poll_opt:${kind}:${i}`,
-          buttonText: { displayText: opt },
-          type: 1
-        })),
-        headerType: 1
-      }, quoted ? { quoted } : {});
+        buttons: [
+          { buttonId: `menu:${kind}:0`, buttonText: { displayText: options[0] }, type: 1 },
+          { buttonId: `menu:${kind}:1`, buttonText: { displayText: options[1] }, type: 1 },
+        ],
+        headerType: 1,
+      });
     } catch {}
-  } catch (e) {
-    logger.warn('sendMenuWithPoll poll:', e.message);
   }
 }
 
-// ===================== RATE LIMIT / ANTI-BAN =====================
+async function sendSectionDetails(sock, groupJid, kind, sectionName, actorJid, meta = null) {
+  const g = getGroup(groupJid);
+  const prefix = g.settings.prefix || '/';
+  const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
+  const actorIsAdmin = await isUserAdminInGroup(sock, groupJid, actorJid, null, meta) || await isOwnerAsync(actorJid, null, sock);
+
+  const header = `📌 *${sectionName}*`;
+  const backPayload = {
+    text: '🔙 Para voltar ao menu use ' + (kind === 'adm' ? `\`${prefix}menuadm\`` : `\`${prefix}menumemb\``),
+  };
+
+  if (sectionName.includes('Moderação')) {
+    if (!actorIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas administradores podem ver esta seção.' });
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 🤖 Bot admin: ${botAdmin ? '🟢 Sim' : '🔴 Não'}`,
+        `┃ 🔓 Abrir grupo: \`${prefix}abrir\``,
+        `┃ 🔒 Fechar grupo: \`${prefix}fechar\``,
+        `┃ ⬆️ Promover (responder/@/número): \`${prefix}promover\``,
+        `┃ ⬇️ Rebaixar: \`${prefix}rebaixar\``,
+        `┃ ❌ Remover: \`${prefix}tirar\``,
+        `┃ ⚠️ Advertir: \`${prefix}adv motivo\``,
+        `┃ 🧹 Limpar advertências: \`${prefix}limpar-adv\``,
+        `┃ 📢 Marcar todos: \`${prefix}hidetag texto\``,
+        `┃ 🔗 Link do grupo: \`${prefix}link-grupo\``,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Proteções')) {
+    if (!actorIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas administradores podem ver esta seção.' });
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 🔗 Anti-Link: ${g.settings.antiLink ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antilink 1/0\``,
+        `┃ 📡 Anti-Status: ${g.settings.antiStatus ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antistatus 1/0\``,
+        `┃ 💬 Anti-Spam: ${g.settings.antiSpam ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antispam 1/0\``,
+        `┃ 🛡️ Anti-Nuke: ${g.settings.antiNuke ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antinuke 1/0\``,
+        `┃ ⚖️ Anti-Golpe: ${g.settings.antiGolpe ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antigolpe 1/0\``,
+        `┃ 🧱 Anti-Trava: ${g.settings.antiTrava ? '🟢 ON' : '⚪ OFF'} — \`${prefix}antitrava 1/0\``,
+        `┃ 👑 Vincular grupo: \`${prefix}guard ${CONFIG.GUARD_CODE}\``,
+        `┃ 📊 Status: \`${prefix}status ${CONFIG.GUARD_CODE}\``,
+        `┃ ⚙️ Configurações: \`${prefix}config ${CONFIG.GUARD_CODE}\``,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Boas-vindas')) {
+    if (!actorIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas administradores podem ver esta seção.' });
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 👋 Boas-vindas: ${g.settings.welcome ? '🟢 ON' : '⚪ OFF'} — \`${prefix}welcome 1/0\``,
+        `┃ ✏️ Texto: \`${prefix}setwelcome Bem-vindo @user!\``,
+        `┃ 🖼️ Imagem: responda uma imagem com \`${prefix}add-img-welcome\``,
+        `┃ 👋 Saída: ${g.settings.exit ? '🟢 ON' : '⚪ OFF'} — \`${prefix}exit 1/0\``,
+        `┃ 📝 Texto atual: ${g.settings.welcomeText}`,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Status do Grupo')) {
+    const total = meta?.participants?.length || 0;
+    const admins = (meta?.participants || []).filter(p => p.admin === 'admin' || p.admin === 'superadmin').length;
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 🔒 Proteção: ${g.guarded ? '🟢 Ativa' : '⚪ Inativa'}`,
+        `┃ 🤖 Bot admin: ${botAdmin ? '🟢 Sim' : '🔴 Não'}`,
+        `┃ 🚨 Emergência: ${g.emergency ? '🔴 ' + g.emergencyReason : '🟢 Inativa'}`,
+        `┃ 👥 Membros: ${total} (${admins} admins)`,
+        `┃ 📋 Incidentes: ${state.incidents.length}`,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Anti-Link')) {
+    if (!actorIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas administradores podem ver esta seção.' });
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ Status: ${g.settings.antiLink ? '🟢 Ativo' : '⚪ Inativo'}`,
+        `┃ Invisível: ${g.settings.antiLinkInvisible ? '🟢 Ativo' : '⚪ Inativo'}`,
+        `┃ Domínios permitidos: ${CONFIG.ALLOWED_DOMAINS.length}`,
+        `┃ Domínios bloqueados: ${CONFIG.BLOCKED_DOMAINS.length}`,
+        `┃ Alterar: \`${prefix}antilink 1/0\``,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Figurinhas')) {
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 🖼️ Foto/figurinha/vizu única → figurinha: responda com \`${prefix}sticker\``,
+        `┃ 🔄 Figurinha → imagem: responda com \`${prefix}toimg\``,
+        `┃ 🔤 Texto estilo brat: \`${prefix}brat texto\``,
+        `┃ ✨ Texto personalizado: \`${prefix}attp texto\``,
+        `┃ ✏️ Renomear: responda figurinha com \`${prefix}rename Pacote | Autor\``,
+        `┃ 🎵 Figurinha + áudio: envie imagem/vídeo com \`${prefix}figaudio\` (ou responda áudio)`,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Ausentar')) {
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 💤 \`${prefix}ausentar motivo\` — marca ausência`,
+        `┃ ✅ \`${prefix}voltei\` — remove ausência`,
+        '┃ Quando alguém te mencionar, o bot avisa o motivo e desde quando está ausente.',
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Status do Bot')) {
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ ⚙️ ${CONFIG.BOT_NAME} v${CONFIG.VERSION}`,
+        `┃ 🔌 WhatsApp: 🟢 Online`,
+        `┃ 👑 Dono: ${CONFIG.OWNER_DISPLAY}`,
+        `┃ 🛡️ Grupos vinculados: ${Object.values(state.groups).filter(g => g.guarded).length}`,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Ajuda')) {
+    return sock.sendMessage(groupJid, {
+      text: [
+        header,
+        '',
+        `┃ 💚 Mande UM comando e aguarde a resposta.`,
+        `┃ 🚫 Comandos repetidos/em sequência podem bloquear você do bot.`,
+        `┃ 🎨 Figurinhas: \`${prefix}sticker\`, \`${prefix}toimg\`, \`${prefix}brat\`, \`${prefix}attp\`, \`${prefix}rename\`, \`${prefix}figaudio\``,
+        `┃ 💤 Ausência: \`${prefix}ausentar motivo\`, \`${prefix}voltei\``,
+        `┃ ⚡ Autopromoção: \`${prefix}seradm\` (se o bot for admin)`,
+        `┃ 📊 Status: \`${prefix}ping\``,
+        '',
+        backPayload.text
+      ].join('\n'),
+    });
+  }
+
+  if (sectionName.includes('Entrar no Grupo')) {
+    try {
+      await sock.sendMessage(groupJid, {
+        text: '🌐 *Entre no nosso grupo oficial:*\n' + GROUP_LINK,
+        interactiveMessage: {
+          header: { title: '🌐 Grupo Oficial', subtitle: CONFIG.BOT_NAME, hasMediaAttachment: false },
+          body: { text: 'Clique no botão abaixo para entrar no grupo.' },
+          footer: { text: '🛡️ Anti-Roubo Bot' },
+          nativeFlowMessage: {
+            buttons: [
+              {
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({
+                  display_text: '🌐 Entrar no Grupo',
+                  url: GROUP_LINK,
+                  merchant_url: GROUP_LINK,
+                }),
+              },
+            ],
+            messageParamsJson: JSON.stringify({}),
+            messageVersion: 1,
+          },
+        },
+      });
+    } catch {
+      await sock.sendMessage(groupJid, { text: '🌐 Entre no nosso grupo oficial:\n' + GROUP_LINK });
+    }
+    return;
+  }
+
+  await sock.sendMessage(groupJid, { text: header + '\n\n' + backPayload.text });
+}
+
+// ===================== RATE LIMIT =====================
 const CMD_WINDOW_MS = 2500;
 function checkRateLimit(userJid, text) {
   const u = normalizeJid(userJid);
   const w = state.warnings[u] || { count: 0, blocked: false, lastTs: 0, lastText: '' };
   if (w.blocked) return { blocked: true, warn: w.count };
+
   const now = Date.now();
   const clean = String(text || '').trim().toLowerCase();
   const tooFast = w.lastTs && now - w.lastTs < CMD_WINDOW_MS;
   const repeated = w.lastText && clean === w.lastText && now - w.lastTs < 8000;
+
   if (tooFast || repeated) {
     w.count += 1;
     w.lastTs = now;
@@ -565,11 +913,90 @@ function checkRateLimit(userJid, text) {
     saveState();
     return { blocked: false, warn: w.count };
   }
+
   w.lastTs = now;
   w.lastText = clean;
   state.warnings[u] = w;
   saveState();
   return { blocked: false, warn: 0 };
+}
+
+// ===================== AUSÊNCIAS =====================
+function checkAbsentMention(groupJid, msg) {
+  const g = state.absences[groupJid] || {};
+  const ci = getContextInfo(msg);
+  const mentions = new Set();
+  if (Array.isArray(ci.mentionedJid)) ci.mentionedJid.forEach(j => mentions.add(normalizeJid(j)));
+  if (ci.participant) mentions.add(normalizeJid(ci.participant));
+
+  const hits = [];
+  for (const [u, data] of Object.entries(g)) {
+    const un = normalizeJid(u);
+    const ud = digitsOnly(u);
+    for (const m of mentions) {
+      if (m === un || digitsOnly(m) === ud) {
+        hits.push({
+          user: u,
+          mentionText: `@${ud}`,
+          reason: data.reason || 'Não informado',
+          since: data.since,
+        });
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+// ===================== WELCOME COM FOTO DE PERFIL =====================
+async function buildWelcomeMessage(sock, groupJid, group, settings, meta, p) {
+  const mention = formatMentionObj(p);
+  const { date, time } = formatNow();
+  const groupName = meta?.subject || 'Grupo';
+  const totalMembers = meta?.participants?.length || 0;
+  const prefix = settings.prefix || '/';
+
+  const caption = [
+    '✦══════════════✦',
+    '💚 𝗕𝗘𝗠-𝗩𝗜𝗡𝗗𝗢(𝗔) 💚',
+    '✦════════════════✦',
+    '',
+    `👋 Olá ${mention.text}! Seja bem-vindo(a) ao grupo!`,
+    '',
+    '╭━━━〔 📌 INFORMAÇÕES 〕━━━╮',
+    `┃ 🏷️ Grupo: ${groupName}`,
+    `┃ 👥 Membros: ${totalMembers}`,
+    `┃ 📅 Data: ${date} • ⏰ ${time}`,
+    `┃ 🔑 Prefixo: ${prefix}`,
+    `┃ 👑 Dono: ${CONFIG.OWNER_DISPLAY}`,
+    '╰━━━━━━━━━━━━━━━━━━',
+    '',
+    (settings.welcomeText || 'Use o prefixo / para abrir o menu.')
+      .replace(/@user/g, mention.text),
+    '',
+    `💚 Digite *${prefix}menumemb* ou *${prefix}menu* para ver os comandos.`
+  ].join('\n');
+
+  const mentionJid = mention.jid || normalizeJid(p.id || p.phoneNumber || p.lid);
+
+  // Tenta baixar a foto de perfil do membro (ou do grupo como fallback)
+  let imageBuf = null;
+  try {
+    let ppUrl = null;
+    try { ppUrl = await sock.profilePictureUrl(mentionJid, 'image'); } catch {}
+    if (!ppUrl) {
+      try { ppUrl = await sock.profilePictureUrl(groupJid, 'image'); } catch {}
+    }
+    if (ppUrl) {
+      const res = await fetch(ppUrl);
+      if (res.ok) {
+        const ab = await res.arrayBuffer();
+        imageBuf = Buffer.from(ab);
+      }
+    }
+  } catch {}
+
+  return { caption, imageBuf, mentionJid };
 }
 
 // ===================== TELEGRAM =====================
@@ -584,7 +1011,7 @@ if (CONFIG.TELEGRAM_TOKEN && CONFIG.TELEGRAM_OWNER_ID) {
     });
     tgBot.onText(/\/help/, msg => {
       if (msg.from.id !== CONFIG.TELEGRAM_OWNER_ID) return;
-      tgBot.sendMessage(msg.chat.id, '📖 Envie /pair 573166086923 para gerar o código de pareamento.');
+      tgBot.sendMessage(msg.chat.id, '📖 Envie /pair 573180771569 para gerar o código de pareamento.');
     });
     tgBot.onText(/\/status/, msg => {
       if (msg.from.id !== CONFIG.TELEGRAM_OWNER_ID) return;
@@ -594,7 +1021,7 @@ if (CONFIG.TELEGRAM_TOKEN && CONFIG.TELEGRAM_OWNER_ID) {
       if (msg.from.id !== CONFIG.TELEGRAM_OWNER_ID) return;
       const number = (match[1] || CONFIG.PAIRING_NUMBER || '').replace(/\D/g, '');
       if (!number || !/^\d{10,15}$/.test(number)) {
-        return tgBot.sendMessage(msg.chat.id, '❌ Use: /pair 573166086923');
+        return tgBot.sendMessage(msg.chat.id, '❌ Use: /pair 573180771569');
       }
       if (!sock) return tgBot.sendMessage(msg.chat.id, '❌ Bot inicializando...');
       if (sock.authState.creds.registered) return tgBot.sendMessage(msg.chat.id, '✅ Já está pareado.');
@@ -619,11 +1046,11 @@ function notifyOwner(text) {
 let sock = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT = 5;
-let pairingTimeout = null;
 
 async function startSock() {
   const { state: authState, saveCreds } = await useMultiFileAuthState(CONFIG.AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
+
   sock = makeWASocket({
     version,
     auth: {
@@ -641,7 +1068,7 @@ async function startSock() {
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr && !sock.authState.creds.registered) {
-      logger.info('📱 QR recebido. Aguardando /pair via Telegram ou código.');
+      logger.info('📱 QR recebido. Aguardando /pair via Telegram.');
       notifyOwner('📱 *WhatsApp aguardando pareamento*\nEnvie /pair <número DDI+DDD>');
     }
     if (connection === 'open') {
@@ -670,7 +1097,7 @@ async function startSock() {
     }
   });
 
-  // ===================== POLL VOTES / BUTTONS =====================
+  // ===================== POLL UPDATES =====================
   sock.ev.on('messages.update', async updates => {
     for (const update of updates) {
       if (!update.pollUpdates) continue;
@@ -679,13 +1106,31 @@ async function startSock() {
         const cached = pollUpdateKey ? pollCache.get(pollUpdateKey) : null;
         if (!cached) continue;
         if (typeof getAggregateVotesInPollMessage !== 'function') continue;
+
         const votes = getAggregateVotesInPollMessage({
           message: cached.message,
           pollUpdates: update.pollUpdates,
         });
-        const chosen = votes.filter(v => (v.voters || []).length > 0).pop();
-        if (!chosen) continue;
-        await handlePollChoice(sock, cached.groupJid, cached.kind, chosen.name, update.key?.participant || update.key?.remoteJid);
+
+        // Descobre quem votou
+        const voter = update.key?.participant || update.key?.remoteJid;
+        let chosenName = null;
+        for (const v of votes) {
+          if ((v.voters || []).some(vj => participantMatches({ id: vj }, voter))) {
+            chosenName = v.name;
+            break;
+          }
+        }
+        if (!chosenName) {
+          const any = votes.find(v => (v.voters || []).length > 0);
+          chosenName = any?.name;
+        }
+        if (!chosenName) continue;
+
+        const targetGroup = cached.groupJid || update.key?.remoteJid;
+        if (!targetGroup || !targetGroup.endsWith('@g.us')) continue;
+
+        await sendSectionDetails(sock, targetGroup, cached.kind, chosenName, voter);
       } catch (e) { logger.warn('poll update:', e.message); }
     }
   });
@@ -693,6 +1138,7 @@ async function startSock() {
   // ===================== MENSAGENS =====================
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
+
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
@@ -703,7 +1149,7 @@ async function startSock() {
         const participant = msg.key.participant || (fromMe ? (sock.user?.id || sock.user?.lid) : remoteJid);
         const participantAlt = msg.key.participantAlt || null;
 
-        // Poll update fallback in messages.upsert
+        // Poll vote via upsert
         if (msg.message.pollUpdateMessage) {
           const pollUpdateKey = msg.message.pollUpdateMessage.pollCreationMessageKey?.id;
           const cached = pollUpdateKey ? pollCache.get(pollUpdateKey) : null;
@@ -713,71 +1159,91 @@ async function startSock() {
                 message: cached.message,
                 pollUpdates: [msg.message.pollUpdateMessage],
               });
-              const senderJid = participant;
-              const chosen = votes.find(v => (v.voters || []).some(vj => digitsOnly(vj) === digitsOnly(senderJid))) || votes.filter(v => (v.voters || []).length > 0).pop();
-              if (chosen) await handlePollChoice(sock, cached.groupJid || remoteJid, cached.kind, chosen.name, senderJid);
+              const chosen = votes.find(v => (v.voters || []).some(vj => participantMatches({ id: vj }, participant)))
+                || votes.find(v => (v.voters || []).length > 0);
+              if (chosen) {
+                await sendSectionDetails(sock, cached.groupJid || remoteJid, cached.kind, chosen.name, participant);
+              }
             } catch {}
           }
           continue;
         }
 
-        // Button response
-        const btnId = msg.message?.buttonsResponseMessage?.selectedButtonId;
-        if (btnId && btnId.startsWith('poll_opt:')) {
-          const [, kind, idxStr] = btnId.split(':');
-          const idx = parseInt(idxStr, 10);
-          const options = kind === 'adm'
-            ? ['📊 Status do Grupo', '🔗 Anti-Link', '🛡️ Anti-Nuke/Golpe', '⚙️ Boas-vindas', '🔒 Abrir/Fechar Grupo', '📜 Moderação']
-            : ['📋 Menu Membro', '🎨 Figurinhas', '💤 Ausentar', '📊 Status', '❓ Ajuda'];
-          if (!remoteJid.endsWith('@g.us')) continue;
-          await handlePollChoice(sock, remoteJid, kind, options[idx], participant);
-          continue;
+        // Button response (menu:kind:idx)
+        const btnId = msg.message?.buttonsResponseMessage?.selectedButtonId
+          || msg.message?.listResponseMessage?.singleSelectReply?.selectedRowId
+          || msg.message?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+        if (btnId && remoteJid.endsWith('@g.us')) {
+          let parsed = btnId;
+          if (typeof btnId === 'string' && btnId.startsWith('{')) {
+            try { parsed = JSON.parse(btnId).id || ''; } catch {}
+          }
+          if (typeof parsed === 'string' && parsed.startsWith('menu:')) {
+            const [, kind, idxStr] = parsed.split(':');
+            const options = kind === 'adm' ? ADMIN_POLL_OPTIONS : MEMBER_POLL_OPTIONS;
+            const idx = parseInt(idxStr, 10);
+            if (options[idx]) {
+              await sendSectionDetails(sock, remoteJid, kind, options[idx], participant);
+              continue;
+            }
+          }
         }
 
-        // ===== STATUS (@broadcast) =====
+        // Status
         if (remoteJid === 'status@broadcast') {
           if (fromMe || !text) continue;
-          const gSettings = null;
-          const linkCheck = checkSuspiciousLink(text);
-          if (linkCheck.suspicious) {
-            addIncident('STATUS_SUSPICIOUS_LINK', { sender: participant, reason: linkCheck.reason, matched: linkCheck.matched, invisible: linkCheck.invisible });
-            notifyOwner(`📡 *Anti-Status:* link suspeito no status de ${participant}\nMotivo: ${linkCheck.reason}\nObs: API do WhatsApp não permite apagar status de terceiros.`);
+          const chk = checkSuspiciousLink(text);
+          if (chk.suspicious) {
+            addIncident('STATUS_SUSPICIOUS_LINK', { sender: participant, reason: chk.reason, matched: chk.matched });
+            notifyOwner(`📡 *Anti-Status:* link suspeito no status de ${participant}\nMotivo: ${chk.reason}`);
           }
           continue;
         }
 
-        // Only groups from here
         if (!remoteJid.endsWith('@g.us')) continue;
         const groupJid = remoteJid;
         const group = getGroup(groupJid);
         const settings = group.settings;
-        const meta = await sock.groupMetadata(groupJid).catch(() => null);
-        if (!meta) continue;
+        let meta = null;
+        try { meta = await sock.groupMetadata(groupJid); } catch { continue; }
 
-        // Cache owner/admin flags
-        const senderIsOwner = fromMe || isOwnerJid(participant, sock) || (participantAlt && isOwnerJid(participantAlt, sock));
+        const senderIsOwner = fromMe || await isOwnerAsync(participant, participantAlt, sock);
         const senderIsBot = fromMe || isBotJid(participant, sock);
-        const senderIsAdmin = await isAdminInGroup(sock, groupJid, participant, meta) || senderIsOwner;
+        const senderIsAdmin = senderIsOwner || await isUserAdminInGroup(sock, groupJid, participant, participantAlt, meta);
 
-        // Anti-status posted inside group
+        // Atualiza estado de admin do bot
+        const botAdminNow = await isBotAdminInGroup(sock, groupJid, meta);
+        group.botIsAdmin = botAdminNow;
+        saveState();
+
+        // Anti-status postado no grupo
         if (settings.antiStatus && msg.message?.groupStatusMessageV2 && !senderIsOwner && !senderIsBot) {
           const stText = extractText(msg);
-          const stCheck = checkSuspiciousLink(stText);
-          if (stCheck.suspicious || settings.antiStatusInvisible) {
-            await safeDeleteMsg(sock, groupJid, msg);
-            addIncident('ANTI_STATUS_GROUP', { groupJid, sender: participant, reason: stCheck.reason || 'status_grupo' });
+          const chk = checkSuspiciousLink(stText);
+          if (chk.suspicious || settings.antiStatusInvisible) {
+            try {
+              await sock.sendMessage(groupJid, {
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant }
+              });
+            } catch {}
+            addIncident('ANTI_STATUS_GROUP', { groupJid, sender: participant, reason: chk.reason || 'status_grupo' });
           }
         }
 
-        // Absence mention check
+        // Aviso de ausência quando mencionado
         const absentList = checkAbsentMention(groupJid, msg);
         if (absentList.length) {
-          const mentions = absentList.map(a => a.user);
-          const lines = absentList.map(a => `${a.mentionText} está ausente.\n📝 Motivo: ${a.reason}\n🕒 Desde: ${new Date(a.since).toLocaleString('pt-BR')}`);
-          await sock.sendMessage(groupJid, { text: `💤 *Aviso de Ausência*\n\n${lines.join('\n\n')}`, mentions }, { quoted: msg });
+          const mentions = absentList.map(a => normalizeJid(a.user));
+          const lines = absentList.map(a =>
+            `${a.mentionText} está ausente.\n📝 Motivo: ${a.reason}\n🕒 Desde: ${new Date(a.since).toLocaleString('pt-BR')}`
+          );
+          await sock.sendMessage(groupJid, {
+            text: `💤 *Aviso de Ausência*\n\n${lines.join('\n\n')}`,
+            mentions
+          }, { quoted: msg });
         }
 
-        // ===== COMMAND PARSING =====
+        // Comandos
         const prefix = settings.prefix || '/';
         const isCommand = text && (text === prefix || text.startsWith(prefix));
         if (isCommand && !senderIsOwner && !senderIsBot) {
@@ -797,19 +1263,18 @@ async function startSock() {
         if (isCommand) {
           const handled = await handleCommand({
             sock, msg, groupJid, group, settings, meta, text,
-            participant, participantAlt, fromMe, senderIsOwner, senderIsBot, senderIsAdmin,
+            participant, participantAlt, fromMe, senderIsOwner, senderIsBot, senderIsAdmin, botAdminNow,
           });
           if (handled) continue;
         }
 
-        // Auto-responders/custom? optional simple skip
+        // Proteções só em grupos vinculados
         if (!group.guarded || senderIsOwner || senderIsBot) continue;
 
-        // ===== ANTI-LINK / INVISÍVEL / ANTI-FLOOD LINKS =====
+        // Anti-link comum e invisível
         if (text && (settings.antiLink || settings.antiLinkInvisible)) {
-          const check = checkSuspiciousLink(text);
-          if (check.suspicious) {
-            // Contar flood de links suspeitos
+          const chk = checkSuspiciousLink(text);
+          if (chk.suspicious) {
             const key = `links:${groupJid}:${normalizeJid(participant)}`;
             const now = Date.now();
             state[key] = (state[key] || []).filter(t => now - t < 10000);
@@ -817,24 +1282,38 @@ async function startSock() {
             saveState();
             const linkCount = state[key].length;
 
-            await safeDeleteMsg(sock, groupJid, msg);
-            addIncident('ANTI_LINK', { groupJid, sender: participant, reason: check.reason, matched: check.matched, invisible: check.invisible, isAdmin: senderIsAdmin });
+            try {
+              await sock.sendMessage(groupJid, {
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant }
+              });
+            } catch {}
+
+            addIncident('ANTI_LINK', { groupJid, sender: participant, reason: chk.reason, matched: chk.matched, invisible: chk.invisible, isAdmin: senderIsAdmin });
+
+            const u = normalizeJid(participant);
+            group.advs[u] = (group.advs[u] || 0) + 1;
+            saveState();
 
             if (linkCount >= 2 || senderIsAdmin) {
-              const u = normalizeJid(participant);
-              group.advs[u] = (group.advs[u] || 0) + 1;
-              saveState();
               if (group.advs[u] >= 3 || linkCount >= 3) {
-                const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
-                if (botAdmin && !isOwnerJid(participant, sock) && !isBotJid(participant, sock)) {
-                  if (senderIsAdmin) await safeGroupUpdate(sock, groupJid, [participant], 'demote');
-                  else await safeGroupUpdate(sock, groupJid, [participant], 'remove');
+                if (botAdminNow) {
+                  const targetP = (meta.participants || []).find(p => participantMatches(p, participant, participantAlt)) || { id: participant };
+                  if (senderIsAdmin) await updateParticipantsSafe(sock, groupJid, targetP, 'demote');
+                  else await updateParticipantsSafe(sock, groupJid, targetP, 'remove');
                   delete group.advs[u];
                   saveState();
-                  await sock.sendMessage(groupJid, { text: `🚫 @${digitsOnly(participant)} excedeu o limite de links suspeitos e foi ${senderIsAdmin ? 'rebaixado' : 'removido'}.`, mentions: [participant] });
+                  const mention = formatMentionObj(targetP);
+                  await sock.sendMessage(groupJid, {
+                    text: `🚫 ${mention.text} excedeu o limite de links suspeitos e foi ${senderIsAdmin ? 'rebaixado' : 'removido'}.`,
+                    mentions: mention.jid ? [mention.jid] : []
+                  });
                 }
               } else {
-                await sock.sendMessage(groupJid, { text: `⚠️ Link suspeito/invisível detectado (${check.reason}). Strike ${group.advs[u]}/3.`, mentions: [participant] });
+                const mention = formatMentionObj(participant);
+                await sock.sendMessage(groupJid, {
+                  text: `⚠️ Link suspeito/invisível detectado (${chk.reason}). Strike ${group.advs[u]}/3.`,
+                  mentions: mention.jid ? [mention.jid] : []
+                });
               }
             }
             continue;
@@ -845,13 +1324,17 @@ async function startSock() {
         if (settings.antiTrava && !senderIsAdmin && !senderIsOwner) {
           const rawLen = JSON.stringify(msg.message || {}).length;
           if (rawLen > 60000 || (text && text.length > 15000)) {
-            await safeDeleteMsg(sock, groupJid, msg);
+            try {
+              await sock.sendMessage(groupJid, {
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant }
+              });
+            } catch {}
             addIncident('ANTITRAVA', { groupJid, sender: participant });
             continue;
           }
         }
 
-        // Anti-spam simples
+        // Anti-spam
         if (settings.antiSpam && text) {
           const key = `spam:${groupJid}:${normalizeJid(participant)}`;
           const now = Date.now();
@@ -859,218 +1342,180 @@ async function startSock() {
           state[key].push(now);
           saveState();
           if (state[key].length >= 6) {
-            await safeDeleteMsg(sock, groupJid, msg);
+            try {
+              await sock.sendMessage(groupJid, {
+                delete: { remoteJid: groupJid, fromMe: false, id: msg.key.id, participant: msg.key.participant }
+              });
+            } catch {}
             addIncident('ANTI_SPAM', { groupJid, sender: participant });
             state[key] = [];
             saveState();
           }
         }
 
-      } catch (e) { logger.error('messages.upsert:', e.message); }
+      } catch (e) {
+        logger.error('messages.upsert:', e.message);
+      }
     }
   });
 
-  // ===================== GRUPO PARTICIPANTES =====================
+  // ===================== PARTICIPANTES =====================
   sock.ev.on('group-participants.update', async update => {
     try {
       const { id: groupJid, action, author, participants } = update;
       if (!groupJid?.endsWith('@g.us')) return;
       const group = getGroup(groupJid);
       const settings = group.settings;
-      const meta = await sock.groupMetadata(groupJid).catch(() => null);
-      const authorJid = author || null;
-      const authorIsOwner = authorJid ? isOwnerJid(authorJid, sock) : false;
-      const authorIsBot = authorJid ? isBotJid(authorJid, sock) : false;
-      const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
-      group.botIsAdmin = botAdmin; saveState();
+      let meta = null;
+      try { meta = await sock.groupMetadata(groupJid); } catch {}
 
-      const affectedRaw = (participants || []).map(p => typeof p === 'string' ? { id: p } : { id: p.id, phoneNumber: p.phoneNumber, lid: p.lid });
+      const authorIsOwner = author ? await isOwnerAsync(author, null, sock) : false;
+      const authorIsBot = author ? isBotJid(author, sock) : false;
+      const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
+      group.botIsAdmin = botAdmin;
+      saveState();
+
+      const affectedRaw = (participants || []).map(p =>
+        typeof p === 'string' ? { id: p } : { id: p.id, phoneNumber: p.phoneNumber, lid: p.lid }
+      );
 
       if (action === 'add') {
         for (const p of affectedRaw) {
+          // Tenta descobrir dados completos no meta
+          const metaP = (meta?.participants || []).find(mp => participantMatches(mp, p.id, p.phoneNumber, p.lid)) || p;
           if (!settings.welcome) continue;
-          const mention = getMentionFromParticipant(p);
-          const welcomeTextRaw = (settings.welcomeText || 'Bem-vindo(a), @user! 💚')
-            .replace(/@user/g, mention.text || '@membro');
-          const welcomeCard = [
-            '✦══════════════✦',
-            `💚 𝗕𝗘𝗠-𝗩𝗜𝗡𝗗𝗢 💚`,
-            '✦════════════════✦',
-            '',
-            `👋 Olá ${mention.text}! Seja bem-vindo(a) ao grupo.`,
-            '',
-            `📜 *${(meta?.subject || 'Grupo')}*`,
-            `🔑 Use o prefixo *${settings.prefix || '/'}* para ver o menu.`,
-            `📋 Digite *${settings.prefix || '/'}menumemb* para comandos de membro.`,
-            `🛡️ Administração restrita aos admins/dono.`,
-            '',
-            welcomeTextRaw
-          ].join('\n');
 
-          if (settings.welcomeImg && fs.existsSync(path.join(CONFIG.DATA_DIR, settings.welcomeImg))) {
-            try {
-              const buf = fs.readFileSync(path.join(CONFIG.DATA_DIR, settings.welcomeImg));
-              await sock.sendMessage(groupJid, { image: buf, caption: welcomeCard, mentions: mention.jid ? [mention.jid] : [] });
-              continue;
-            } catch {}
+          const built = await buildWelcomeMessage(sock, groupJid, group, settings, meta, metaP);
+          try {
+            if (built.imageBuf) {
+              await sock.sendMessage(groupJid, {
+                image: built.imageBuf,
+                caption: built.caption,
+                mentions: built.mentionJid ? [built.mentionJid] : [],
+              });
+            } else {
+              await sock.sendMessage(groupJid, {
+                text: built.caption,
+                mentions: built.mentionJid ? [built.mentionJid] : [],
+              });
+            }
+          } catch (e) {
+            await sock.sendMessage(groupJid, { text: built.caption, mentions: built.mentionJid ? [built.mentionJid] : [] }).catch(() => {});
           }
-          await sock.sendMessage(groupJid, { text: welcomeCard, mentions: mention.jid ? [mention.jid] : [] });
         }
       }
 
       if (action === 'remove') {
         for (const p of affectedRaw) {
           if (settings.exit) {
-            const mention = getMentionFromParticipant(p);
-            const txt = (settings.exitMsg || '@user saiu do grupo.').replace(/@user/g, mention.text || '@membro');
-            await sock.sendMessage(groupJid, { text: `👋 ${txt}`, mentions: mention.jid ? [mention.jid] : [] });
+            const mention = formatMentionObj(p);
+            const txt = (settings.exitMsg || '@user saiu do grupo.').replace(/@user/g, mention.text);
+            await sock.sendMessage(groupJid, {
+              text: `👋 ${txt}`,
+              mentions: mention.jid ? [mention.jid] : []
+            }).catch(() => {});
           }
         }
-        // anti-nuke
-        if (group.guarded && settings.antiNuke && authorJid && !authorIsOwner && !authorIsBot) {
-          trackAndHandleNuke(groupJid, group, 'remove', authorJid, affectedRaw, meta, botAdmin);
+        if (group.guarded && settings.antiNuke && author && !authorIsOwner && !authorIsBot) {
+          trackNuke(groupJid, group, 'remove', author, affectedRaw, botAdmin);
         }
       }
 
       if (action === 'demote') {
-        if (group.guarded && authorJid && !authorIsOwner && !authorIsBot) {
-          // Proteção do dono / anti-golpe
+        if (group.guarded && author && !authorIsOwner && !authorIsBot) {
           const ownerAffected = affectedRaw.some(p => isOwnerJid(p.id, sock) || isOwnerJid(p.phoneNumber, sock));
           if (ownerAffected && settings.ownerProtect) {
-            group.emergency = true; group.emergencyReason = 'owner_demoted'; saveState();
+            group.emergency = true;
+            group.emergencyReason = 'owner_demoted';
+            saveState();
             if (botAdmin) {
-              if (sock.user?.id) await safeGroupUpdate(sock, groupJid, [sock.user.id], 'promote');
-              await safeGroupUpdate(sock, groupJid, [authorJid], 'demote');
+              const botId = sock.user?.id;
+              const botMetaP = (meta?.participants || []).find(p => participantMatches(p, botId, sock.user?.lid));
+              if (botMetaP) await updateParticipantsSafe(sock, groupJid, botMetaP, 'promote');
+              const authorMetaP = (meta?.participants || []).find(p => participantMatches(p, author)) || { id: author };
+              await updateParticipantsSafe(sock, groupJid, authorMetaP, 'demote');
             }
-            await sock.sendMessage(groupJid, { text: '🚨 *TENTATIVA DE ROUBO DO GRUPO*: o dono foi rebaixado por admin não autorizado. Posição restaurada e infrator rebaixado.' });
-            notifyOwner(`🚨 Dono rebaixado no grupo ${groupJid} por ${authorJid}`);
-            addIncident('OWNER_DEMOTED', { groupJid, author: authorJid });
+            await sock.sendMessage(groupJid, {
+              text: '🚨 *TENTATIVA DE ROUBO DO GRUPO*: o dono foi rebaixado por admin não autorizado. Cargo restaurado e infrator rebaixado.'
+            }).catch(() => {});
+            notifyOwner(`🚨 Dono rebaixado no grupo ${groupJid} por ${author}`);
+            addIncident('OWNER_DEMOTED', { groupJid, author });
             return;
           }
+
           if (settings.antiGolpe) {
-            group.emergency = true; group.emergencyReason = 'anti_golpe_demote'; saveState();
+            group.emergency = true;
+            group.emergencyReason = 'anti_golpe_demote';
+            saveState();
             if (botAdmin) {
-              await safeGroupUpdate(sock, groupJid, affectedRaw.map(p => p.id), 'promote');
-              await safeGroupUpdate(sock, groupJid, [authorJid], 'demote');
+              // Re-promove quem foi rebaixado
+              for (const p of affectedRaw) {
+                const mp = (meta?.participants || []).find(x => participantMatches(x, p.id, p.phoneNumber, p.lid)) || p;
+                await updateParticipantsSafe(sock, groupJid, mp, 'promote');
+              }
+              const authorMetaP = (meta?.participants || []).find(p => participantMatches(p, author)) || { id: author };
+              await updateParticipantsSafe(sock, groupJid, authorMetaP, 'demote');
             }
-            await sock.sendMessage(groupJid, { text: '🚨 *ANTI-GOLPE*: administrador rebaixado sem autorização. Cargos restaurados e infrator rebaixado.' });
-            notifyOwner(`🚨 Anti-golpe no grupo ${groupJid}. Autor: ${authorJid}`);
-            addIncident('ANTI_GOLPE_DEMOTE', { groupJid, author: authorJid, affected: affectedRaw.map(p => p.id) });
+            await sock.sendMessage(groupJid, {
+              text: '🚨 *ANTI-GOLPE*: administrador rebaixado sem autorização. Cargos restaurados e infrator rebaixado.'
+            }).catch(() => {});
+            notifyOwner(`🚨 Anti-golpe no grupo ${groupJid}. Autor: ${author}`);
+            addIncident('ANTI_GOLPE_DEMOTE', { groupJid, author });
           }
         }
       }
 
       if (action === 'promote') {
-        if (group.guarded && authorJid && !authorIsOwner && !authorIsBot && settings.antiGolpe) {
-          addIncident('UNAUTHORIZED_PROMOTE', { groupJid, author: authorJid, affected: affectedRaw.map(p => p.id) });
-          await sock.sendMessage(groupJid, { text: `⚠️ *Promoção não autorizada* por ${authorJid}. Apenas o proprietário deve promover administradores.` });
+        if (group.guarded && author && !authorIsOwner && !authorIsBot && settings.antiGolpe) {
+          addIncident('UNAUTHORIZED_PROMOTE', { groupJid, author, affected: affectedRaw.map(p => p.id) });
+          await sock.sendMessage(groupJid, {
+            text: `⚠️ *Promoção não autorizada* por ${author}. Apenas o dono deve promover administradores.`
+          }).catch(() => {});
           if (botAdmin && group.emergency) {
-            await safeGroupUpdate(sock, groupJid, affectedRaw.map(p => p.id), 'demote');
+            for (const p of affectedRaw) {
+              const mp = (meta?.participants || []).find(x => participantMatches(x, p.id, p.phoneNumber, p.lid)) || p;
+              await updateParticipantsSafe(sock, groupJid, mp, 'demote');
+            }
           }
         }
       }
-
-    } catch (e) { logger.error('group-participants:', e.message); }
+    } catch (e) {
+      logger.error('group-participants:', e.message);
+    }
   });
 }
 
 // ===================== NUKE TRACKER =====================
-const nukeWindow = new Map(); // key groupJid:actor -> [ts]
-function trackAndHandleNuke(groupJid, group, action, authorJid, affectedRaw, meta, botAdmin) {
-  const key = `${groupJid}:${normalizeJid(authorJid)}`;
+const nukeWindow = new Map();
+function trackNuke(groupJid, group, action, author, affectedRaw, botAdmin) {
+  const key = `${groupJid}:${normalizeJid(author)}`;
   const now = Date.now();
   const arr = (nukeWindow.get(key) || []).filter(t => now - t < 60000);
   arr.push(now);
   nukeWindow.set(key, arr);
   if (arr.length >= 3) {
-    group.emergency = true; group.emergencyReason = 'anti_nuke'; saveState();
-    if (botAdmin) safeGroupUpdate(sock, groupJid, [authorJid], 'demote');
-    sock.sendMessage(groupJid, { text: '🚨 *ANTI-NUKE*: remoções em massa detectadas. Modo de emergência ativado e infrator rebaixado.' }).catch(() => {});
-    notifyOwner(`🚨 Anti-Nuke no grupo ${groupJid}. Autor: ${authorJid}`);
-    addIncident('ANTI_NUKE', { groupJid, author: authorJid, count: arr.length });
+    group.emergency = true;
+    group.emergencyReason = 'anti_nuke';
+    saveState();
+    if (botAdmin) {
+      updateParticipantsSafe(sock, groupJid, { id: author }, 'demote').catch(() => {});
+    }
+    sock.sendMessage(groupJid, {
+      text: '🚨 *ANTI-NUKE*: remoções em massa detectadas. Modo de emergência ativado e infrator rebaixado.'
+    }).catch(() => {});
+    notifyOwner(`🚨 Anti-Nuke no grupo ${groupJid}. Autor: ${author}`);
+    addIncident('ANTI_NUKE', { groupJid, author, count: arr.length });
     nukeWindow.delete(key);
   }
 }
 
-// ===================== ABSENCE =====================
-function checkAbsentMention(groupJid, msg) {
-  const g = state.absences[groupJid] || {};
-  const ci = getContextInfo(msg);
-  const mentionsSet = new Set();
-  if (Array.isArray(ci.mentionedJid)) ci.mentionedJid.forEach(j => mentionsSet.add(normalizeJid(j)));
-  if (ci.participant) mentionsSet.add(normalizeJid(ci.participant));
-  const hits = [];
-  for (const [u, data] of Object.entries(g)) {
-    const un = normalizeJid(u);
-    const ud = digitsOnly(u);
-    for (const m of mentionsSet) {
-      if (m === un || digitsOnly(m) === ud) {
-        hits.push({ user: u, mentionText: `@${ud}`, reason: data.reason || 'Não informado', since: data.since });
-        break;
-      }
-    }
-  }
-  return hits;
-}
-
-// ===================== POLL CHOICE HANDLER =====================
-async function handlePollChoice(sock, groupJid, kind, optionName, voterJid) {
-  const group = getGroup(groupJid);
-  const settings = group.settings;
-  const meta = await sock.groupMetadata(groupJid).catch(() => null);
-  const voterIsAdmin = await isAdminInGroup(sock, groupJid, voterJid, meta) || isOwnerJid(voterJid, sock);
-  const prefix = settings.prefix || '/';
-
-  if (optionName.includes('Menu Admin')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas administradores podem abrir o Menu Admin.' });
-    return sendMenuWithPoll(sock, groupJid, 'adm');
-  }
-  if (optionName.includes('Menu Membro')) return sendMenuWithPoll(sock, groupJid, 'memb');
-  if (optionName.includes('Figurinhas')) {
-    return sock.sendMessage(groupJid, { text: '🎨 *Figurinhas*\n\n• Responda uma foto/vizu única com `/sticker`\n• Responda uma figurinha com `/toimg`\n• `/brat texto` — texto\n• `/rename pacote | autor` — responder figurinha\n• `/attp texto` — personalizada\n• `/figaudio` — figurinha + áudio' });
-  }
-  if (optionName.includes('Ausentar')) {
-    return sock.sendMessage(groupJid, { text: '💤 Envie `/ausentar (motivo)` para avisar que está ausente. Use `/voltei` para remover.' });
-  }
-  if (optionName.includes('Status')) {
-    return sock.sendMessage(groupJid, { text: `📊 *Status do Grupo*\n🔒 Proteção: ${group.guarded ? '🟢 Ativa' : '⚪ Inativa (use /guard GUARD1)'}\n🚨 Emergência: ${group.emergency ? '🔴 ' + group.emergencyReason : '🟢 Inativa'}\n🤖 Bot admin: ${group.botIsAdmin === true ? '🟢 Sim' : '🔴 Não'}\n📋 Incidentes: ${state.incidents.length}` });
-  }
-  if (optionName.includes('Ajuda')) {
-    return sock.sendMessage(groupJid, { text: `❓ Digite ${prefix}menumemb para comandos de membro. Dúvidas: ${prefix}info comando.` });
-  }
-  if (optionName.includes('Anti-Link')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas admins.' });
-    return sock.sendMessage(groupJid, { text: `🔗 Anti-Link: ${settings.antiLink ? '🟢 Ativo' : '⚪ Inativo'}\nInvisível: ${settings.antiLinkInvisible ? '🟢 Ativo' : '⚪ Inativo'}\nAlterar: ${prefix}antilink 1/0` });
-  }
-  if (optionName.includes('Anti-Nuke')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas admins.' });
-    return sock.sendMessage(groupJid, { text: `🛡️ Anti-Nuke: ${settings.antiNuke ? '🟢' : '⚪'}\nAnti-Golpe: ${settings.antiGolpe ? '🟢' : '⚪'}\nAlterar: ${prefix}antinuke 1/0 e ${prefix}antigolpe 1/0` });
-  }
-  if (optionName.includes('Boas-vindas')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas admins.' });
-    return sock.sendMessage(groupJid, { text: `👋 Boas-vindas: ${settings.welcome ? '🟢 Ativo' : '⚪ Inativo'}\nTexto atual: ${settings.welcomeText}\nAlterar: ${prefix}setwelcome texto com @user\nImagem: responda imagem com ${prefix}add-img-welcome` });
-  }
-  if (optionName.includes('Abrir/Fechar')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas admins.' });
-    if (!group.botIsAdmin) return sock.sendMessage(groupJid, { text: '❌ O bot precisa ser admin para alterar o grupo.' });
-    try {
-      const isAnnounce = meta?.announce;
-      await sock.groupSettingUpdate(groupJid, isAnnounce ? 'not_announcement' : 'announcement');
-      return sock.sendMessage(groupJid, { text: isAnnounce ? '🔓 Grupo aberto.' : '🔒 Grupo fechado.' });
-    } catch (e) { return sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }); }
-  }
-  if (optionName.includes('Moderação')) {
-    if (!voterIsAdmin) return sock.sendMessage(groupJid, { text: '⛔ Apenas admins.' });
-    return sock.sendMessage(groupJid, { text: `📜 Moderação:\n${prefix}admin @ / ${prefix}rebaixar @ / ${prefix}tirar @\n${prefix}adv @ motivo\n${prefix}abrir / ${prefix}fechar\n${prefix}hidetag texto` });
-  }
-}
-
-// ===================== COMMAND HANDLER =====================
+// ===================== HANDLER DE COMANDOS =====================
 async function handleCommand(ctx) {
   const {
     sock, msg, groupJid, group, settings, meta, text,
-    participant, participantAlt, fromMe, senderIsOwner, senderIsBot, senderIsAdmin,
+    participant, participantAlt, fromMe, senderIsOwner, senderIsBot, senderIsAdmin, botAdminNow,
   } = ctx;
+
   const prefix = settings.prefix || '/';
   const clean = text.trim();
   const rawBody = clean === prefix ? '' : clean.slice(prefix.length).trim();
@@ -1078,58 +1523,70 @@ async function handleCommand(ctx) {
   const cmd = parts[0] ? parts[0].toLowerCase() : '';
   const args = parts.slice(1).join(' ').trim();
 
-  // Prefix alone or /menu /menumemb => member menu
-  if (clean === prefix || cmd === 'menu' || cmd === 'menumemb' || cmd === 'menuppp') {
-    await sendMenuWithPoll(sock, groupJid, 'memb', msg);
+  // Prefixo sozinho, /menu, /menumemb
+  if (clean === prefix || ['menu', 'menumemb', 'menuppp'].includes(cmd)) {
+    await sendInteractiveMenu(sock, groupJid, 'memb', meta, msg);
     return true;
   }
 
-  // Admin menus
-  if (cmd === 'menuadm' || cmd === 'menuadms' || cmd === 'menuadmin') {
+  // /menuadm /menuadms
+  if (['menuadm', 'menuadms', 'menuadmin'].includes(cmd)) {
     if (!senderIsAdmin && !senderIsOwner) {
-      await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para usar comandos administrativos.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para executar comandos administrativos.' }, { quoted: msg });
       return true;
     }
-    await sendMenuWithPoll(sock, groupJid, 'adm', msg);
+    await sendInteractiveMenu(sock, groupJid, 'adm', meta, msg);
     return true;
   }
 
-  // /ping
   if (cmd === 'ping') {
-    await sock.sendMessage(groupJid, { text: `🏓 Pong!\n⚙️ ${CONFIG.BOT_NAME} v${CONFIG.VERSION}\n🔌 Online` }, { quoted: msg });
+    await sock.sendMessage(groupJid, {
+      text: `🏓 Pong!\n⚙️ ${CONFIG.BOT_NAME} v${CONFIG.VERSION}\n🤖 Bot admin: ${botAdminNow ? '🟢 Sim' : '🔴 Não'}\n🔌 Online`
+    }, { quoted: msg });
     return true;
   }
 
-  // /info
   if (cmd === 'info') {
-    await sock.sendMessage(groupJid, { text: `ℹ️ *Ajuda de comando*\nUse ${prefix}menumemb para ver todos os comandos de membro e ${prefix}menuadm para admins.` }, { quoted: msg });
+    await sock.sendMessage(groupJid, {
+      text: `ℹ️ *Ajuda*\nUse ${prefix}menumemb para comandos de membro e ${prefix}menuadm para administração.`
+    }, { quoted: msg });
     return true;
   }
 
-  // /ausentar
+  // Ausência
   if (cmd === 'ausentar' || cmd === 'ausente') {
     const u = normalizeJid(participant);
     if (!state.absences[groupJid]) state.absences[groupJid] = {};
-    state.absences[groupJid][u] = { reason: args || 'Sem motivo informado', since: Date.now() };
+    state.absences[groupJid][u] = {
+      reason: args || 'Sem motivo informado',
+      since: Date.now(),
+    };
     saveState();
-    await sock.sendMessage(groupJid, { text: `💤 Ausência registrada para @${digitsOnly(u)}.\n📝 Motivo: ${args || 'Sem motivo informado'}\nQuando alguém te mencionar, avisarei.`, mentions: [u] }, { quoted: msg });
+    const mention = formatMentionObj(participant);
+    await sock.sendMessage(groupJid, {
+      text: `💤 Ausência registrada para ${mention.text}.\n📝 Motivo: ${args || 'Sem motivo informado'}\nQuando alguém te mencionar, avisarei.`,
+      mentions: mention.jid ? [mention.jid] : []
+    }, { quoted: msg });
     return true;
   }
 
-  // /voltei
   if (cmd === 'voltei' || cmd === 'voltar') {
     const u = normalizeJid(participant);
     if (state.absences[groupJid]?.[u]) {
       delete state.absences[groupJid][u];
       saveState();
-      await sock.sendMessage(groupJid, { text: `✅ @${digitsOnly(u)} voltou! Ausência removida.`, mentions: [u] }, { quoted: msg });
+      const mention = formatMentionObj(participant);
+      await sock.sendMessage(groupJid, {
+        text: `✅ ${mention.text} voltou! Ausência removida.`,
+        mentions: mention.jid ? [mention.jid] : []
+      }, { quoted: msg });
     } else {
       await sock.sendMessage(groupJid, { text: 'ℹ️ Você não estava marcado como ausente.' }, { quoted: msg });
     }
     return true;
   }
 
-  // /brat
+  // Figurinhas
   if (cmd === 'brat') {
     if (!args) { await sock.sendMessage(groupJid, { text: '❌ Use: /brat texto' }, { quoted: msg }); return true; }
     try {
@@ -1139,7 +1596,6 @@ async function handleCommand(ctx) {
     return true;
   }
 
-  // /attp
   if (cmd === 'attp') {
     if (!args) { await sock.sendMessage(groupJid, { text: '❌ Use: /attp texto' }, { quoted: msg }); return true; }
     try {
@@ -1149,115 +1605,169 @@ async function handleCommand(ctx) {
     return true;
   }
 
-  // /sticker
-  if (cmd === 'sticker' || cmd === 'fig' || cmd === 's') {
-    const target = getTargetMediaMessage(msg);
-    if (!target) { await sock.sendMessage(groupJid, { text: '❌ Responda a uma imagem, figurinha ou visualização única com /sticker.' }, { quoted: msg }); return true; }
+  if (['sticker', 'fig', 's'].includes(cmd)) {
+    const target = getMediaTarget(msg);
+    if (!target) {
+      await sock.sendMessage(groupJid, { text: '❌ Responda a uma imagem, vídeo, figurinha ou visualização única com /sticker.' }, { quoted: msg });
+      return true;
+    }
     try {
-      const inner = unwrapMessage(target.message);
-      const buffer = await downloadMediaMessage({ ...target, message: inner }, 'buffer', {}, { logger });
-      if (inner.imageMessage) {
-        const st = await imageBufferToSticker(buffer);
+      const inner = target.inner;
+      const buffer = await downloadTarget(target);
+
+      if (inner.imageMessage && buffer) {
+        const st = await bufferToSticker(buffer);
         await sock.sendMessage(groupJid, { sticker: st }, { quoted: msg });
-      } else if (inner.videoMessage) {
-        // fallback: enviar vídeo como gif/nota ou tentar avisar
-        await sock.sendMessage(groupJid, { video: buffer, gifPlayback: true, caption: '🎬 Vídeo convertido' }, { quoted: msg });
-      } else if (inner.stickerMessage) {
+      } else if (inner.stickerMessage && buffer) {
         await sock.sendMessage(groupJid, { sticker: buffer }, { quoted: msg });
+      } else if (inner.videoMessage) {
+        // Extrai thumbnail do vídeo como figurinha válida (sem depender de ffmpeg)
+        const thumb = thumbToBuffer(inner.videoMessage.jpegThumbnail) || buffer;
+        if (thumb) {
+          const st = await bufferToSticker(thumb);
+          await sock.sendMessage(groupJid, { sticker: st }, { quoted: msg });
+        } else {
+          await sock.sendMessage(groupJid, { text: '❌ Não foi possível extrair imagem do vídeo.' }, { quoted: msg });
+        }
       } else {
         await sock.sendMessage(groupJid, { text: '❌ Tipo não suportado para figurinha.' }, { quoted: msg });
       }
-    } catch (e) { await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg }); }
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg });
+    }
     return true;
   }
 
-  // /toimg
   if (cmd === 'toimg' || cmd === 'toimage') {
-    const target = getTargetMediaMessage(msg);
+    const target = getMediaTarget(msg);
     if (!target) { await sock.sendMessage(groupJid, { text: '❌ Responda a uma figurinha com /toimg.' }, { quoted: msg }); return true; }
     try {
-      const inner = unwrapMessage(target.message);
-      const buffer = await downloadMediaMessage({ ...target, message: inner }, 'buffer', {}, { logger });
+      const inner = target.inner;
       if (!inner.stickerMessage && !inner.imageMessage) {
         await sock.sendMessage(groupJid, { text: '❌ Responda a uma figurinha ou imagem.' }, { quoted: msg });
         return true;
       }
-      const png = await sharp(buffer).png().toBuffer();
+      const buffer = await downloadTarget(target);
+      if (!buffer) throw new Error('download vazio');
+      const png = sharp ? await sharp(buffer).png().toBuffer() : buffer;
       await sock.sendMessage(groupJid, { image: png, caption: '✅ Convertido por Anti-Roubo Bot' }, { quoted: msg });
-    } catch (e) { await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg }); }
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg });
+    }
     return true;
   }
 
-  // /rename
   if (cmd === 'rename') {
-    const target = getTargetMediaMessage(msg);
+    const target = getMediaTarget(msg);
     if (!target) { await sock.sendMessage(groupJid, { text: '❌ Responda a uma figurinha/imagem com: /rename Pacote | Autor' }, { quoted: msg }); return true; }
-    const [pack, author] = args.includes('|') ? args.split('|').map(s => s.trim()) : [args || 'Anti-Roubo Bot', 'Fera'];
     try {
-      const inner = unwrapMessage(target.message);
-      const buffer = await downloadMediaMessage({ ...target, message: inner }, 'buffer', {}, { logger });
-      let webp;
-      if (inner.stickerMessage) webp = addStickerExif(buffer, pack, author);
-      else webp = await imageBufferToSticker(buffer, pack, author);
-      await sock.sendMessage(groupJid, { sticker: webp }, { quoted: msg });
-    } catch (e) { await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg }); }
+      const buffer = await downloadTarget(target);
+      if (!buffer) throw new Error('download vazio');
+      const st = await bufferToSticker(buffer);
+      await sock.sendMessage(groupJid, { sticker: st }, { quoted: msg });
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg });
+    }
     return true;
   }
 
-  // /figaudio
-  if (cmd === 'figaudio' || cmd === 'figsom') {
-    const quotedCi = getContextInfo(msg);
-    const quotedMsg = quotedCi.quotedMessage ? { ...msg, message: quotedCi.quotedMessage } : null;
-    const quotedInner = quotedMsg ? unwrapMessage(quotedMsg.message) : null;
+  if (cmd === 'figaudio' || cmd === 'figsom' || cmd === 'fogaudio') {
     const currentInner = unwrapMessage(msg.message);
-    // image from current or quoted, audio from quoted/current
-    const imageMsg = (currentInner?.imageMessage) ? msg : (quotedInner?.imageMessage ? quotedMsg : null);
-    const audioMsg = (quotedInner?.audioMessage) ? quotedMsg : (currentInner?.audioMessage ? msg : null);
-    if (!imageMsg || !audioMsg) {
-      await sock.sendMessage(groupJid, { text: '❌ Envie uma imagem com legenda /figaudio respondendo a um áudio, ou responda uma imagem e tenha o áudio citado.' }, { quoted: msg });
+    const ci = getContextInfo(msg);
+    const quotedMsg = ci.quotedMessage ? { ...msg, message: ci.quotedMessage } : null;
+    const quotedInner = quotedMsg ? unwrapMessage(quotedMsg.message) : null;
+
+    // Pega mídia visual (imagem ou vídeo) e áudio em qualquer combinação
+    const visualTarget =
+      currentInner?.imageMessage || currentInner?.videoMessage
+        ? { msg, inner: currentInner }
+        : quotedInner?.imageMessage || quotedInner?.videoMessage
+          ? { msg: quotedMsg, inner: quotedInner }
+          : null;
+
+    const audioTarget =
+      quotedInner?.audioMessage
+        ? { msg: quotedMsg, inner: quotedInner }
+        : currentInner?.audioMessage
+          ? { msg, inner: currentInner }
+          : null;
+
+    if (!visualTarget) {
+      await sock.sendMessage(groupJid, {
+        text: '❌ Envie/responda uma imagem ou vídeo com `/figaudio` (e cite um áudio, se tiver).'
+      }, { quoted: msg });
       return true;
     }
+
     try {
-      const imgBuf = await downloadMediaMessage({ ...imageMsg, message: unwrapMessage(imageMsg.message) }, 'buffer', {}, { logger });
-      const audBuf = await downloadMediaMessage({ ...audioMsg, message: unwrapMessage(audioMsg.message) }, 'buffer', {}, { logger });
-      const st = await imageBufferToSticker(imgBuf);
-      await sock.sendMessage(groupJid, { sticker: st }, { quoted: msg });
-      await sock.sendMessage(groupJid, { audio: audBuf, mimetype: 'audio/mp4', ptt: false }, { quoted: msg });
-    } catch (e) { await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg }); }
+      const vInner = visualTarget.inner;
+      let stickerBuf = null;
+
+      if (vInner.imageMessage) {
+        const imgBuf = await downloadTarget(visualTarget);
+        if (imgBuf) stickerBuf = await bufferToSticker(imgBuf);
+      } else if (vInner.videoMessage) {
+        const thumb = thumbToBuffer(vInner.videoMessage.jpegThumbnail);
+        if (thumb) stickerBuf = await bufferToSticker(thumb);
+      }
+
+      if (stickerBuf) {
+        await sock.sendMessage(groupJid, { sticker: stickerBuf }, { quoted: msg });
+      }
+
+      if (audioTarget) {
+        const audBuf = await downloadTarget(audioTarget);
+        if (audBuf) {
+          await sock.sendMessage(groupJid, {
+            audio: audBuf,
+            mimetype: audioTarget.inner.audioMessage?.mimetype || 'audio/mp4',
+            ptt: false,
+          }, { quoted: msg });
+        }
+      } else if (vInner.videoMessage) {
+        // Sem áudio citado: envia o vídeo em reprodução (com o som original) + já mandou o sticker acima
+        const vidBuf = await downloadTarget(visualTarget);
+        if (vidBuf) {
+          await sock.sendMessage(groupJid, { video: vidBuf, gifPlayback: false }, { quoted: msg });
+        }
+      } else {
+        await sock.sendMessage(groupJid, {
+          text: 'ℹ️ Figurinha criada da imagem. Para enviar áudio junto, responda a um áudio com `/figaudio`.'
+        }, { quoted: msg });
+      }
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg });
+    }
     return true;
   }
 
-  // /sugestao / /bug
   if (cmd === 'sugestao' || cmd === 'bug') {
     notifyOwner(`📩 *${cmd.toUpperCase()}* de ${participant}\nGrupo: ${groupJid}\nTexto: ${args || '(vazio)'}`);
-    await sock.sendMessage(groupJid, { text: `✅ ${cmd === 'bug' ? 'Bug reportado' : 'Sugestão enviada'} ao proprietário. Obrigado!` }, { quoted: msg });
+    await sock.sendMessage(groupJid, {
+      text: `✅ ${cmd === 'bug' ? 'Bug reportado' : 'Sugestão enviada'} ao proprietário. Obrigado!`
+    }, { quoted: msg });
     return true;
   }
 
-  // ===== ADMIN COMMANDS =====
-  const adminCommands = [
-    'guard', 'status', 'config', 'seradm', 'admin', 'promover', 'rebaixar', 'rebeixar',
-    'tirar', 'remover', 'ban', 'bam', 'adv', 'advertencia', 'ver-adv', 'limpar-adv',
-    'abrir', 'fechar', 'hidetag', 'link-grupo', 'welcome', 'setwelcome',
-    'add-img-welcome', 'legendabv', 'antilink', 'antistatus', 'antispam',
-    'antinuke', 'antigolpe', 'antitrava', 'setprefix'
-  ];
-  if (!adminCommands.includes(cmd)) return false;
-
-  // /seradm is open to any member (when bot is admin) as requested previously
+  // /seradm (aberto para membros, se bot for admin)
   if (cmd === 'seradm') {
     if (fromMe) { await sock.sendMessage(groupJid, { text: '✅ A conta do bot/dono já é admin.' }, { quoted: msg }); return true; }
-    const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
-    if (!botAdmin) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser administrador para promover alguém.' }, { quoted: msg }); return true; }
+    if (!botAdminNow) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser administrador para promover alguém.' }, { quoted: msg }); return true; }
     if (senderIsAdmin) { await sock.sendMessage(groupJid, { text: '✅ Você já é administrador.' }, { quoted: msg }); return true; }
-    const ok = await safeGroupUpdate(sock, groupJid, [participant], 'promote');
-    await sock.sendMessage(groupJid, { text: ok ? `✅ @${digitsOnly(participant)} agora é administrador via /seradm.` : '❌ Falha ao promover.', mentions: [participant] }, { quoted: msg });
+
+    const metaP = (meta?.participants || []).find(p => participantMatches(p, participant, participantAlt)) || { id: participant };
+    const ok = await updateParticipantsSafe(sock, groupJid, metaP, 'promote');
+    const mention = formatMentionObj(metaP);
+    await sock.sendMessage(groupJid, {
+      text: ok ? `✅ ${mention.text} agora é administrador via /seradm.` : '❌ Falha ao promover.',
+      mentions: mention.jid ? [mention.jid] : []
+    }, { quoted: msg });
     return true;
   }
 
-  // /guard /status /config owner-only
-  if (cmd === 'guard' || cmd === 'status' || cmd === 'config') {
-    if (!senderIsOwner && !fromMe) {
+  // /guard /status /config (somente dono)
+  if (['guard', 'status', 'config'].includes(cmd)) {
+    if (!senderIsOwner) {
       await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para executar comandos.' }, { quoted: msg });
       return true;
     }
@@ -1266,42 +1776,64 @@ async function handleCommand(ctx) {
         await sock.sendMessage(groupJid, { text: `❌ Código inválido. Use: /guard ${CONFIG.GUARD_CODE}` }, { quoted: msg });
         return true;
       }
-      group.guarded = true; group.boundAt = new Date().toISOString();
+      group.guarded = true;
+      group.boundAt = new Date().toISOString();
+      group.botIsAdmin = botAdminNow;
       saveState();
-      const botAdmin = await isBotAdminInGroup(sock, groupJid, meta);
-      group.botIsAdmin = botAdmin; saveState();
       await sock.sendMessage(groupJid, {
-        text: `✅ *Proteção ativada!*\n🔗 Grupo vinculado: ${groupJid}\n${botAdmin ? '🛡️ Bot é administrador.' : '⚠️ Promova o bot a admin para contenção.'}\n\nUse /menuadm e /menumemb.`
+        text: `✅ *Proteção ativada!*\n🔗 Grupo vinculado: ${groupJid}\n${botAdminNow ? '🛡️ Bot é administrador.' : '⚠️ Promova o bot a admin para contenção.'}\n\nUse /menuadm e /menumemb.`
       }, { quoted: msg });
       return true;
     }
     if (cmd === 'status') {
-      if (args !== CONFIG.GUARD_CODE) { await sock.sendMessage(groupJid, { text: `❌ Código inválido. Use: /status ${CONFIG.GUARD_CODE}` }, { quoted: msg }); return true; }
+      if (args !== CONFIG.GUARD_CODE) {
+        await sock.sendMessage(groupJid, { text: `❌ Código inválido. Use: /status ${CONFIG.GUARD_CODE}` }, { quoted: msg });
+        return true;
+      }
       await sock.sendMessage(groupJid, {
-        text: `📊 *STATUS*\n🔒 Proteção: ${group.guarded ? '🟢 Ativa' : '⚪ Inativa'}\n🚨 Emergência: ${group.emergency ? '🔴 ' + group.emergencyReason : '🟢 Inativa'}\n🤖 Bot admin: ${group.botIsAdmin ? '🟢 Sim' : '🔴 Não'}\n🛡️ Anti-Nuke: ${settings.antiNuke ? '🟢' : '⚪'}\n🔗 Anti-Link: ${settings.antiLink ? '🟢' : '⚪'}\n⚖️ Anti-Golpe: ${settings.antiGolpe ? '🟢' : '⚪'}\n📋 Incidentes: ${state.incidents.length}`
+        text: `📊 *STATUS*\n🔒 Proteção: ${group.guarded ? '🟢 Ativa' : '⚪ Inativa'}\n🚨 Emergência: ${group.emergency ? '🔴 ' + group.emergencyReason : '🟢 Inativa'}\n🤖 Bot admin: ${botAdminNow ? '🟢 Sim' : '🔴 Não'}\n🛡️ Anti-Nuke: ${settings.antiNuke ? '🟢' : '⚪'}\n🔗 Anti-Link: ${settings.antiLink ? '🟢' : '⚪'}\n⚖️ Anti-Golpe: ${settings.antiGolpe ? '🟢' : '⚪'}\n📋 Incidentes: ${state.incidents.length}`
       }, { quoted: msg });
       return true;
     }
     if (cmd === 'config') {
-      if (args !== CONFIG.GUARD_CODE) { await sock.sendMessage(groupJid, { text: `❌ Código inválido. Use: /config ${CONFIG.GUARD_CODE}` }, { quoted: msg }); return true; }
+      if (args !== CONFIG.GUARD_CODE) {
+        await sock.sendMessage(groupJid, { text: `❌ Código inválido. Use: /config ${CONFIG.GUARD_CODE}` }, { quoted: msg });
+        return true;
+      }
       await sock.sendMessage(groupJid, {
-        text: `⚙️ *CONFIGURAÇÕES*\n🔑 GUARD: ${CONFIG.GUARD_CODE}\n📌 Prefixo: ${settings.prefix}\n👋 Welcome: ${settings.welcome ? 'on' : 'off'}\n🔗 Anti-link: ${settings.antiLink ? 'on' : 'off'}\n📡 Anti-status: ${settings.antiStatus ? 'on' : 'off'}\n🛡️ Anti-nuke: ${settings.antiNuke ? 'on' : 'off'}\n⚖️ Anti-golpe: ${settings.antiGolpe ? 'on' : 'off'}`
+        text: `⚙️ *CONFIGURAÇÕES*\n🔑 GUARD: ${CONFIG.GUARD_CODE}\n📌 Prefixo: ${prefix}\n👋 Welcome: ${settings.welcome ? 'on' : 'off'}\n🔗 Anti-link: ${settings.antiLink ? 'on' : 'off'}\n📡 Anti-status: ${settings.antiStatus ? 'on' : 'off'}\n🛡️ Anti-nuke: ${settings.antiNuke ? 'on' : 'off'}\n⚖️ Anti-golpe: ${settings.antiGolpe ? 'on' : 'off'}`
       }, { quoted: msg });
       return true;
     }
   }
 
-  // Remaining admin commands require admin or owner
+  // ===== COMANDOS ADMIN =====
+  const adminCommands = [
+    'admin', 'promover', 'rebaixar', 'rebeixar', 'tirar', 'remover', 'ban', 'bam',
+    'adv', 'advertencia', 'ver-adv', 'limpar-adv', 'abrir', 'fechar', 'hidetag',
+    'link-grupo', 'welcome', 'exit', 'setwelcome', 'legendabv', 'add-img-welcome',
+    'antilink', 'antistatus', 'antispam', 'antinuke', 'antigolpe', 'antitrava',
+    'setprefix', 'roleta-russa', 'delete'
+  ];
+
+  if (!adminCommands.includes(cmd)) return false;
+
   if (!senderIsAdmin && !senderIsOwner) {
     await sock.sendMessage(groupJid, { text: '⛔ Você não tem autorização para executar comandos administrativos.' }, { quoted: msg });
     return true;
   }
 
   // Toggles
-  if (cmd === 'antilink' || cmd === 'antistatus' || cmd === 'antispam' || cmd === 'antinuke' || cmd === 'antigolpe' || cmd === 'antitrava' || cmd === 'welcome') {
-    const val = args === '1' || args.toLowerCase() === 'on';
-    const map = { antilink: 'antiLink', antistatus: 'antiStatus', antispam: 'antiSpam', antinuke: 'antiNuke', antigolpe: 'antiGolpe', antitrava: 'antiTrava', welcome: 'welcome' };
+  if (['antilink', 'antistatus', 'antispam', 'antinuke', 'antigolpe', 'antitrava', 'welcome', 'exit'].includes(cmd)) {
+    const val = args === '1' || args.toLowerCase() === 'on' || args.toLowerCase() === 'ativar';
+    const map = {
+      antilink: 'antiLink', antistatus: 'antiStatus', antispam: 'antiSpam',
+      antinuke: 'antiNuke', antigolpe: 'antiGolpe', antitrava: 'antiTrava',
+      welcome: 'welcome', exit: 'exit'
+    };
     settings[map[cmd]] = val;
+    if (cmd === 'antilink') settings.antiLinkInvisible = val;
+    if (cmd === 'antistatus') settings.antiStatusInvisible = val;
     saveState();
     await sock.sendMessage(groupJid, { text: `✅ ${cmd} agora está ${val ? 'ATIVADO 🟢' : 'DESATIVADO ⚪'}.` }, { quoted: msg });
     return true;
@@ -1319,25 +1851,22 @@ async function handleCommand(ctx) {
     if (!args) { await sock.sendMessage(groupJid, { text: '❌ Use: /setwelcome texto com @user' }, { quoted: msg }); return true; }
     settings.welcomeText = args;
     saveState();
-    await sock.sendMessage(groupJid, { text: `✅ Texto de boas-vindas atualizado.` }, { quoted: msg });
+    await sock.sendMessage(groupJid, { text: '✅ Texto de boas-vindas atualizado.' }, { quoted: msg });
     return true;
   }
 
   if (cmd === 'add-img-welcome') {
     const quoted = getContextInfo(msg).quotedMessage;
-    if (!quoted?.imageMessage) { await sock.sendMessage(groupJid, { text: '❌ Responda a uma imagem com /add-img-welcome' }, { quoted: msg }); return true; }
-    try {
-      const buf = await downloadMediaMessage({ ...msg, message: quoted }, 'buffer', {}, { logger });
-      const fname = `welcome_${groupJid.replace(/\D/g, '')}.jpg`;
-      fs.writeFileSync(path.join(CONFIG.DATA_DIR, fname), buf);
-      settings.welcomeImg = fname; saveState();
-      await sock.sendMessage(groupJid, { text: '✅ Imagem de boas-vindas salva!' }, { quoted: msg });
-    } catch (e) { await sock.sendMessage(groupJid, { text: `❌ Falha: ${e.message}` }, { quoted: msg }); }
+    if (!quoted?.imageMessage) {
+      await sock.sendMessage(groupJid, { text: '❌ Responda a uma imagem com /add-img-welcome' }, { quoted: msg });
+      return true;
+    }
+    await sock.sendMessage(groupJid, { text: 'ℹ️ O bot já usa automaticamente a foto de perfil do membro nas boas-vindas!' }, { quoted: msg });
     return true;
   }
 
   if (cmd === 'abrir' || cmd === 'fechar') {
-    if (!(await isBotAdminInGroup(sock, groupJid, meta))) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser admin.' }, { quoted: msg }); return true; }
+    if (!botAdminNow) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser admin.' }, { quoted: msg }); return true; }
     try {
       await sock.groupSettingUpdate(groupJid, cmd === 'abrir' ? 'not_announcement' : 'announcement');
       await sock.sendMessage(groupJid, { text: cmd === 'abrir' ? '🔓 Grupo aberto.' : '🔒 Grupo fechado.' }, { quoted: msg });
@@ -1346,7 +1875,7 @@ async function handleCommand(ctx) {
   }
 
   if (cmd === 'hidetag') {
-    const mentions = (meta?.participants || []).map(p => p.id);
+    const mentions = (meta?.participants || []).map(p => p.id).filter(Boolean);
     await sock.sendMessage(groupJid, { text: args || '📢', mentions });
     return true;
   }
@@ -1359,53 +1888,118 @@ async function handleCommand(ctx) {
     return true;
   }
 
+  // Promover / rebaixar / tirar
   if (['admin', 'promover', 'rebaixar', 'rebeixar', 'tirar', 'remover', 'ban', 'bam'].includes(cmd)) {
-    if (!(await isBotAdminInGroup(sock, groupJid, meta))) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser admin.' }, { quoted: msg }); return true; }
-    const target = getTargetParticipant(msg, meta, sock);
-    if (!target) { await sock.sendMessage(groupJid, { text: '❌ Responda à mensagem da pessoa, marque com @ ou digite o número com DDI.' }, { quoted: msg }); return true; }
+    if (!botAdminNow) {
+      await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser administrador do grupo para isso.' }, { quoted: msg });
+      return true;
+    }
+    const target = await findTargetParticipant(sock, groupJid, msg, args, meta);
+    if (!target) {
+      await sock.sendMessage(groupJid, { text: '❌ Responda à mensagem da pessoa, marque com @ ou digite o número com DDI.' }, { quoted: msg });
+      return true;
+    }
     if (isOwnerJid(target.id, sock) || isOwnerJid(target.phoneNumber, sock)) {
-      await sock.sendMessage(groupJid, { text: '🛡️ O proprietário não pode ser rebaixado nem removido.' }, { quoted: msg }); return true;
+      await sock.sendMessage(groupJid, { text: '🛡️ O proprietário não pode ser rebaixado nem removido.' }, { quoted: msg });
+      return true;
     }
     if (isBotJid(target.id, sock)) {
-      await sock.sendMessage(groupJid, { text: '🛡️ O próprio bot não pode ser rebaixado/removido por comando.' }, { quoted: msg }); return true;
+      await sock.sendMessage(groupJid, { text: '🛡️ O próprio bot não pode ser rebaixado/removido por comando.' }, { quoted: msg });
+      return true;
     }
+
     const action = (cmd === 'admin' || cmd === 'promover') ? 'promote'
-      : (cmd === 'rebaixar' || cmd === 'rebeixar') ? 'demote' : 'remove';
-    const ok = await safeGroupUpdate(sock, groupJid, [target.id], action);
-    const label = action === 'promote' ? 'promovido(a) a administrador' : action === 'demote' ? 'rebaixado(a)' : 'removido(a)';
-    await sock.sendMessage(groupJid, { text: ok ? `✅ ${target.mention.text} ${label}.` : '❌ Falha na ação.', mentions: [target.mention.jid || target.id] }, { quoted: msg });
+      : (cmd === 'rebaixar' || cmd === 'rebeixar') ? 'demote'
+      : 'remove';
+
+    const ok = await updateParticipantsSafe(sock, groupJid, target, action);
+    const label = action === 'promote' ? 'promovido(a) a administrador'
+      : action === 'demote' ? 'rebaixado(a)'
+      : 'removido(a)';
+
+    await sock.sendMessage(groupJid, {
+      text: ok ? `✅ ${target.mention.text} ${label}.` : '❌ Falha na ação (verifique se o bot é admin).',
+      mentions: target.mention.jid ? [target.mention.jid] : []
+    }, { quoted: msg });
     return true;
   }
 
   if (cmd === 'adv' || cmd === 'advertencia') {
-    const target = getTargetParticipant(msg, meta, sock);
+    const target = await findTargetParticipant(sock, groupJid, msg, args.replace(/^@?\S+\s*/, ''), meta);
     if (!target) { await sock.sendMessage(groupJid, { text: '❌ Marque/responda quem receberá advertência.' }, { quoted: msg }); return true; }
     const u = normalizeJid(target.id);
     group.advs[u] = (group.advs[u] || 0) + 1;
     saveState();
     if (group.advs[u] >= 3) {
-      if (await isBotAdminInGroup(sock, groupJid, meta)) await safeGroupUpdate(sock, groupJid, [target.id], 'remove');
-      delete group.advs[u]; saveState();
-      await sock.sendMessage(groupJid, { text: `🚫 ${target.mention.text} atingiu 3 advertências e foi removido.`, mentions: [target.mention.jid || target.id] }, { quoted: msg });
+      if (botAdminNow) await updateParticipantsSafe(sock, groupJid, target, 'remove');
+      delete group.advs[u];
+      saveState();
+      await sock.sendMessage(groupJid, {
+        text: `🚫 ${target.mention.text} atingiu 3 advertências e foi removido.`,
+        mentions: target.mention.jid ? [target.mention.jid] : []
+      }, { quoted: msg });
     } else {
-      await sock.sendMessage(groupJid, { text: `⚠️ ${target.mention.text} recebeu advertência (${group.advs[u]}/3).`, mentions: [target.mention.jid || target.id] }, { quoted: msg });
+      await sock.sendMessage(groupJid, {
+        text: `⚠️ ${target.mention.text} recebeu advertência (${group.advs[u]}/3).`,
+        mentions: target.mention.jid ? [target.mention.jid] : []
+      }, { quoted: msg });
     }
     return true;
   }
 
   if (cmd === 'ver-adv') {
-    const target = getTargetParticipant(msg, meta, sock);
+    const target = await findTargetParticipant(sock, groupJid, msg, args, meta);
     if (!target) { await sock.sendMessage(groupJid, { text: '❌ Marque a pessoa.' }, { quoted: msg }); return true; }
     const count = group.advs[normalizeJid(target.id)] || 0;
-    await sock.sendMessage(groupJid, { text: `📊 ${target.mention.text} tem ${count} advertência(s).`, mentions: [target.mention.jid || target.id] }, { quoted: msg });
+    await sock.sendMessage(groupJid, {
+      text: `📊 ${target.mention.text} tem ${count} advertência(s).`,
+      mentions: target.mention.jid ? [target.mention.jid] : []
+    }, { quoted: msg });
     return true;
   }
 
   if (cmd === 'limpar-adv') {
-    const target = getTargetParticipant(msg, meta, sock);
+    const target = await findTargetParticipant(sock, groupJid, msg, args, meta);
     if (!target) { await sock.sendMessage(groupJid, { text: '❌ Marque a pessoa.' }, { quoted: msg }); return true; }
-    delete group.advs[normalizeJid(target.id)]; saveState();
-    await sock.sendMessage(groupJid, { text: `🧹 Advertências de ${target.mention.text} limpas.`, mentions: [target.mention.jid || target.id] }, { quoted: msg });
+    delete group.advs[normalizeJid(target.id)];
+    saveState();
+    await sock.sendMessage(groupJid, {
+      text: `🧹 Advertências de ${target.mention.text} limpas.`,
+      mentions: target.mention.jid ? [target.mention.jid] : []
+    }, { quoted: msg });
+    return true;
+  }
+
+  if (cmd === 'roleta-russa') {
+    if (!botAdminNow) { await sock.sendMessage(groupJid, { text: '❌ O bot precisa ser admin.' }, { quoted: msg }); return true; }
+    const eligible = (meta?.participants || []).filter(p =>
+      p.admin !== 'admin' && p.admin !== 'superadmin' &&
+      !isOwnerJid(p.id, sock) && !isBotJid(p.id, sock)
+    );
+    if (!eligible.length) { await sock.sendMessage(groupJid, { text: '🎲 Nenhum membro elegível.' }, { quoted: msg }); return true; }
+    const chosen = eligible[Math.floor(Math.random() * eligible.length)];
+    const ok = await updateParticipantsSafe(sock, groupJid, chosen, 'remove');
+    const mention = formatMentionObj(chosen);
+    await sock.sendMessage(groupJid, {
+      text: ok ? `🎲 A roleta escolheu ${mention.text} e removeu.` : '❌ Falha ao remover.',
+      mentions: mention.jid ? [mention.jid] : []
+    }, { quoted: msg });
+    return true;
+  }
+
+  if (cmd === 'delete') {
+    const ci = getContextInfo(msg);
+    if (ci.stanzaId) {
+      try {
+        await sock.sendMessage(groupJid, {
+          delete: { remoteJid: groupJid, fromMe: false, id: ci.stanzaId, participant: ci.participant }
+        });
+      } catch {
+        await sock.sendMessage(groupJid, { text: '❌ Não foi possível apagar.' }, { quoted: msg });
+      }
+    } else {
+      await sock.sendMessage(groupJid, { text: '⚠️ Responda à mensagem que deseja apagar.' }, { quoted: msg });
+    }
     return true;
   }
 
