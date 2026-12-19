@@ -1,6 +1,11 @@
 const config = require('./config');
 const store = require('./store');
-const { isOwnerAsync } = require('./utils');
+const {
+  isOwnerAsync,
+  isBotSync,
+  isBotAdminInGroup,
+  resolveTargetParticipant
+} = require('./utils');
 
 async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {}) {
   const clean = (text || '').trim();
@@ -9,66 +14,120 @@ async function handleCommand(text, senderJid, senderAltJid, groupJid, opts = {})
   const parts = clean.split(/\s+/);
   const command = parts[0].toLowerCase();
   const code = parts[1] || '';
+  const argsText = parts.slice(1).join(' ').trim();
 
-  const validCommands = ['/guard', '/status', '/config'];
+  const validCommands = [
+    '/guard', '/status', '/config',
+    '/admin', '/rebaixar', '/rebeixar', '/tirar', '/remover'
+  ];
   if (!validCommands.includes(command)) return null;
 
-  const { fromMe = false, sock = null } = opts;
+  const { sock = null, msg = null } = opts;
 
-  const authorized = fromMe ? true : await isOwnerAsync(senderJid, senderAltJid, sock);
-  if (!authorized) return '⛔ Você não tem autorização para executar comandos.';
-  if (code !== config.GUARD_CODE) return '❌ Código inválido.';
+  const authorized = await isOwnerAsync(senderJid, senderAltJid, sock);
+  if (!authorized) {
+    return '⛔ Você não tem autorização para executar comandos.';
+  }
 
-  switch (command) {
-    case '/guard': {
-      if (!groupJid || !groupJid.endsWith('@g.us')) {
-        return '⚠️ Este comando deve ser executado dentro de um grupo.';
-      }
-      const was = store.isGroupGuarded(groupJid);
-      store.bindGroup(groupJid);
-      store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid || 'owner', wasAlreadyGuarded: was });
+  if (!groupJid || !groupJid.endsWith('@g.us')) {
+    return '⚠️ Este comando deve ser executado dentro de um grupo.';
+  }
 
-      let botInfo = '';
-      try {
-        const meta = await sock.groupMetadata(groupJid);
-        const botPn = (sock.user?.id || '').split(':')[0].split('@')[0];
-        const botLid = (sock.user?.lid || '').split(':')[0].split('@')[0];
-        const botP = meta.participants.find(p => {
-          const id = (p.id || '').split(':')[0].split('@')[0];
-          const lid = (p.lid || p.phoneNumber || '').split(':')[0].split('@')[0];
-          return id === botPn || id === botLid || lid === botPn || lid === botLid;
-        });
-        const isAdmin = botP && (botP.admin === 'admin' || botP.admin === 'superadmin');
-        store.updateGroupState(groupJid, { botIsAdmin: Boolean(isAdmin) });
-        botInfo = isAdmin
-          ? '\n🛡️ Permissões do bot: *Administrador* (pode apagar, rebaixar e conter).'
-          : '\n⚠️ Permissões do bot: *Participante comum*. Promova o bot a admin para ações de contenção.';
-      } catch (e) {
-        botInfo = `\n⚠️ Não foi possível verificar permissões do bot: ${e.message}`;
-      }
+  // Comandos administrativos manuais
+  if (['/admin', '/rebaixar', '/rebeixar', '/tirar', '/remover'].includes(command)) {
+    const botAdmin = await isBotAdminInGroup(sock, groupJid);
+    if (!botAdmin) {
+      return '❌ O bot não é administrador deste grupo. Promova o bot a admin para usar este comando.';
+    }
 
+    const target = await resolveTargetParticipant(sock, groupJid, msg, argsText);
+    if (!target) {
       return (
-        `✅ *Proteção ativada!*\n` +
-        `🔗 Grupo vinculado: ${groupJid}\n` +
-        botInfo + `\n\n` +
-        `*Módulos ativos:*\n` +
-        `• 👑 Proteção do proprietário\n` +
-        `• 🤖 Autoconsciência e verificação de permissões\n` +
-        `• 🛡️ Anti-Nuke (4 admins ou 5 membros em 60s)\n` +
-        `• ⚖️ Anti-Abuso Admin (3 rebaixamentos em 60s)\n` +
-        `• 🚨 Detecção de ataque coordenado\n` +
-        `• 🔗 Anti-Link avançado\n` +
-        `• 💬 Anti-Spam proporcional`
+        '❌ Não encontrei essa pessoa no grupo.\n' +
+        'Use respondendo à mensagem dela, marcando com @ ou digitando o número com DDI+DDD.\n' +
+        'Exemplo: `/admin 573001234567`'
       );
     }
 
-    case '/status':
-      return generateStatus(groupJid);
-    case '/config':
-      return generateConfig();
-    default:
-      return null;
+    const targetIsOwner = await isOwnerAsync(target.id, target.participant.phoneNumber, sock);
+    if (targetIsOwner) {
+      return '🛡️ O proprietário autorizado não pode ser rebaixado nem removido.';
+    }
+
+    const targetIsBot = isBotSync(target.id, target.participant.lid, sock);
+    if (targetIsBot) {
+      return '🛡️ O próprio bot não pode ser rebaixado nem removido por comando.';
+    }
+
+    try {
+      if (command === '/admin') {
+        await sock.groupParticipantsUpdate(groupJid, [target.id], 'promote');
+        store.addIncident('MANUAL_PROMOTE', { groupJid, author: senderJid, target: target.id });
+        return `✅ ${target.label} promovido a administrador.`;
+      }
+
+      if (command === '/rebaixar' || command === '/rebeixar') {
+        await sock.groupParticipantsUpdate(groupJid, [target.id], 'demote');
+        store.addIncident('MANUAL_DEMOTE', { groupJid, author: senderJid, target: target.id });
+        return `✅ ${target.label} rebaixado de administrador.`;
+      }
+
+      if (command === '/tirar' || command === '/remover') {
+        await sock.groupParticipantsUpdate(groupJid, [target.id], 'remove');
+        store.addIncident('MANUAL_REMOVE', { groupJid, author: senderJid, target: target.id });
+        return `✅ ${target.label} removido do grupo.`;
+      }
+    } catch (e) {
+      return `❌ Falha ao executar a ação: ${e.message}`;
+    }
   }
+
+  // Comandos com código GUARD1
+  if (command === '/guard') {
+    if (code !== config.GUARD_CODE) {
+      return `❌ Código inválido. Use exatamente: /guard ${config.GUARD_CODE}`;
+    }
+
+    const was = store.isGroupGuarded(groupJid);
+    store.bindGroup(groupJid);
+    store.addIncident('GUARD_ACTIVATED', { groupJid, activatedBy: senderJid || 'owner', wasAlreadyGuarded: was });
+
+    const botAdmin = await isBotAdminInGroup(sock, groupJid);
+    store.updateGroupState(groupJid, { botIsAdmin: botAdmin });
+
+    const adminMsg = botAdmin
+      ? '🛡️ Bot é administrador: pode apagar mensagens, rebaixar e conter.'
+      : '⚠️ Bot NÃO é administrador. Promova o bot a admin para as ações de contenção funcionarem.';
+
+    return (
+      `✅ *Proteção ativada!*\n` +
+      `🔗 Grupo vinculado: ${groupJid}\n` +
+      `${adminMsg}\n\n` +
+      `*Módulos ativos:*\n` +
+      `• 👑 Proteção do proprietário\n` +
+      `• 🛡️ Anti-Nuke (4 admins ou 5 membros em 60s)\n` +
+      `• ⚖️ Anti-Abuso Admin (3 rebaixamentos em 60s)\n` +
+      `• 🚨 Ataque coordenado\n` +
+      `• 🔗 Anti-Link avançado\n` +
+      `• 💬 Anti-Spam proporcional`
+    );
+  }
+
+  if (command === '/status') {
+    if (code !== config.GUARD_CODE) {
+      return `❌ Código inválido. Use exatamente: /status ${config.GUARD_CODE}`;
+    }
+    return generateStatus(groupJid);
+  }
+
+  if (command === '/config') {
+    if (code !== config.GUARD_CODE) {
+      return `❌ Código inválido. Use exatamente: /config ${config.GUARD_CODE}`;
+    }
+    return generateConfig();
+  }
+
+  return null;
 }
 
 function generateStatus(groupJid) {
@@ -77,7 +136,6 @@ function generateStatus(groupJid) {
   const emergency = st?.emergency;
   const botAdmin = st?.botIsAdmin;
   const groups = store.getGuardedGroups();
-
   const on = guarded ? '🟢 Ativo' : '⚪ Inativo (use /guard GUARD1)';
 
   return [
