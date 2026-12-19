@@ -5,15 +5,16 @@ const http = require('http');
 
 const config = require('./config');
 const { createAuthState } = require('./auth');
-const { handleCommand } = require('./commands');
+const { handleCommand, handleButtonAction } = require('./commands');
 const protection = require('./protection');
 const store = require('./store');
+const ui = require('./ui');
 const {
   resolveSenderNumber,
   isOwnerAsync,
   isBotSync,
-  isBotAdminInGroup,
-  findBotParticipantInMeta
+  findBotParticipantInMeta,
+  findParticipantInMeta
 } = require('./utils');
 const telegram = require('./telegram');
 
@@ -26,7 +27,6 @@ let pairingInProgress = false;
 let pairingTimeout = null;
 let permissionCheckTimer = null;
 
-// HTTP keep-alive para Render não hibernar
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -36,12 +36,13 @@ http.createServer((req, res) => {
 });
 
 function extractParticipantInfo(p) {
-  if (typeof p === 'string') return { id: p, admin: null, phoneNumber: null, lid: null };
+  if (typeof p === 'string') return { id: p, admin: null, phoneNumber: null, lid: null, name: null };
   return {
     id: p.id || p.jid || '',
     admin: p.admin || null,
     phoneNumber: p.phoneNumber || null,
-    lid: p.lid || null
+    lid: p.lid || null,
+    name: p.notify || p.name || null
   };
 }
 
@@ -62,8 +63,15 @@ async function verifyBotPermissions(groupJid, notify = true) {
 
   if (wasAdmin === true && isAdmin === false && notify) {
     store.addIncident('BOT_PERMISSION_LOST', { groupJid });
-    await sock.sendMessage(groupJid, {
-      text: '⚠️ *ALERTA*: o bot perdeu o cargo de administrador. Ações de contenção desativadas até que volte a ser admin.'
+    const body = ui.prettyAlert('⚠️ PERMISSÃO PERDIDA', [
+      'O bot perdeu o cargo de administrador.',
+      'Ações de contenção (apagar, rebaixar, remover) ficarão limitadas até voltar a ser admin.'
+    ], 'Promova o bot novamente');
+    await ui.sendRich(sock, groupJid, {
+      body,
+      footer: '🛡️ Anti-Roubo',
+      buttons: [{ id: 'act:status', text: '📊 Status' }],
+      fallbackText: body
     });
     await telegram.sendOwner(`⚠️ Bot perdeu admin no grupo ${groupJid}.`);
   } else if (wasAdmin === false && isAdmin === true && notify) {
@@ -123,6 +131,24 @@ async function deleteMessage(groupJid, msg) {
   } catch (e) {
     logger.warn(`Não foi possível apagar mensagem: ${e.message}`);
     return false;
+  }
+}
+
+async function sendResult(groupJid, result, msg) {
+  if (!result) return;
+  if (typeof result === 'string') {
+    await sock.sendMessage(groupJid, { text: result }, { quoted: msg });
+    return;
+  }
+  if (result.rich) {
+    await ui.sendRich(sock, groupJid, { ...result.rich, quoted: msg });
+    return;
+  }
+  if (result.text) {
+    await sock.sendMessage(groupJid, {
+      text: result.text,
+      mentions: result.mentions || []
+    }, { quoted: msg });
   }
 }
 
@@ -208,7 +234,7 @@ async function startSock() {
       if (qr && !sock.authState.creds.registered) {
         logger.info('📱 QR recebido. Aguardando /pair <número> via Telegram.');
         await telegram.sendOwner(
-          '📱 *WhatsApp aguardando pareamento*\n\nEnvie `/pair <número com DDI+DDD>` (ex: `/pair 573001234567`).'
+          '📱 *WhatsApp aguardando pareamento*\n\nEnvie `/pair <número com DDI+DDD>` (ex: `/pair 573166086923`).'
         );
       }
 
@@ -216,7 +242,7 @@ async function startSock() {
         logger.info('✅ Conectado ao WhatsApp');
         logger.info(`👤 sock.user.id: ${sock.user?.id || 'n/d'}`);
         logger.info(`🆔 sock.user.lid: ${sock.user?.lid || 'n/d'}`);
-        logger.info(`👑 OWNER_NUMBER configurado: ${config.OWNER_NUMBER || 'n/d'}`);
+        logger.info(`👑 OWNER_NUMBER: ${config.OWNER_NUMBER || 'n/d'}`);
         reconnectAttempts = 0;
         pairingInProgress = false;
         if (pairingTimeout) { clearTimeout(pairingTimeout); pairingTimeout = null; }
@@ -266,69 +292,182 @@ async function startSock() {
       for (const msg of messages) {
         try {
           if (!msg.message) continue;
-          const groupJid = msg.key.remoteJid;
-          if (!groupJid || !groupJid.endsWith('@g.us')) continue;
+          const remoteJid = msg.key.remoteJid;
+          if (!remoteJid) continue;
+
+          const text = ui.extractMessageText(msg);
+          const buttonId = ui.extractButtonResponse(msg);
+
+          // ===== STATUS (@broadcast) =====
+          if (remoteJid === 'status@broadcast') {
+            if (!text || !config.ANTI_STATUS_LINKS) continue;
+            const statusFromMe = Boolean(msg.key.fromMe);
+            const statusParticipant = msg.key.participant || remoteJid;
+            const statusAlt = msg.key.participantAlt;
+
+            if (statusFromMe) continue; // status do próprio dono/bot
+            if (await isOwnerAsync(statusParticipant, statusAlt, sock)) continue;
+
+            const statusLink = protection.analyzeStatusLink(text, statusParticipant);
+            if (statusLink) {
+              logger.warn(`📡 Link suspeito em status de ${statusParticipant}: ${statusLink.reason}`);
+              await telegram.sendOwner(
+                `📡 *Anti-Status*: link suspeito detectado no status de ${statusParticipant}\n` +
+                `Motivo: ${statusLink.reason}\n` +
+                `Obs.: não é possível apagar status de terceiros pela API do WhatsApp.`
+              );
+            }
+            continue;
+          }
+
+          // Apenas grupos
+          if (!remoteJid.endsWith('@g.us')) continue;
+          const groupJid = remoteJid;
 
           const fromMe = Boolean(msg.key.fromMe);
-          const text =
-            msg.message.conversation ||
-            msg.message.extendedTextMessage?.text ||
-            msg.message.imageMessage?.caption ||
-            msg.message.videoMessage?.caption ||
-            '';
-          if (!text) continue;
-
           const participant = msg.key.participant || (fromMe ? (sock.user?.id || sock.user?.lid) : undefined);
           const participantAlt = msg.key.participantAlt || (fromMe ? sock.user?.lid : undefined);
-          const senderNumber = resolveSenderNumber(participant, participantAlt);
 
-          // Comandos (inclui /guard, /status, /config, /admin, /rebaixar, /tirar)
-          const commandResponse = await handleCommand(text, participant, participantAlt, groupJid, {
+          // ===== RESPOSTA DE BOTÃO/LISTA =====
+          if (buttonId) {
+            const result = await handleButtonAction(buttonId, participant, participantAlt, groupJid, {
+              sock,
+              fromMe
+            });
+            if (result) {
+              await sendResult(groupJid, result, msg);
+            }
+            continue;
+          }
+
+          if (!text) continue;
+
+          const senderNumber = resolveSenderNumber(participant, participantAlt);
+          const isOwnerMsg = fromMe || (await isOwnerAsync(participant, participantAlt, sock));
+          const isBotMsg = fromMe || isBotSync(participant, participantAlt, sock);
+
+          // ===== COMANDOS =====
+          const commandResult = await handleCommand(text, participant, participantAlt, groupJid, {
             sock,
             msg,
             fromMe
           });
-          if (commandResponse) {
-            await sock.sendMessage(groupJid, { text: commandResponse }, { quoted: msg });
+          if (commandResult) {
+            await sendResult(groupJid, commandResult, msg);
             continue;
           }
 
-          const isOwnerMsg = await isOwnerAsync(participant, participantAlt, sock);
-          const isBotMsg = fromMe || isBotSync(participant, participantAlt, sock);
-
+          // Dono e bot são isentos de anti-link/anti-spam/ban
           if (isOwnerMsg || isBotMsg) continue;
           if (!store.isGroupGuarded(groupJid)) continue;
 
-          const linkResult = protection.analyzeMessageForLink(text, senderNumber || participant);
+          const st = store.getGroupState(groupJid);
+          let meta = await getGroupMeta(groupJid);
+          let botIsAdmin = st?.botIsAdmin === true;
+          if (meta) {
+            const botP = await findBotParticipantInMeta(sock, meta);
+            botIsAdmin = Boolean(botP && (botP.admin === 'admin' || botP.admin === 'superadmin'));
+            store.updateGroupState(groupJid, { botIsAdmin });
+          }
+
+          const senderP = meta ? findParticipantInMeta(meta, sock, participant, participantAlt) : null;
+          const senderIsAdmin = Boolean(senderP && (senderP.admin === 'admin' || senderP.admin === 'superadmin'));
+          const senderObj = senderP || { id: participant, phoneNumber: participantAlt, name: null };
+          const senderMention = ui.formatMention(senderObj);
+
+          // ===== ANTI-LINK =====
+          const linkResult = protection.analyzeMessageForLink(text, senderNumber || participant, {
+            senderIsAdmin
+          });
           if (linkResult) {
-            await deleteMessage(groupJid, msg);
-            await sock.sendMessage(groupJid, {
-              text: `⚠️ Link suspeito detectado (${linkResult.reason}). Mensagem removida.`
+            const deleted = await deleteMessage(groupJid, msg);
+            const strike = protection.trackLinkStrike(
+              groupJid,
+              senderNumber || participant,
+              senderIsAdmin
+            );
+
+            const lines = [
+              `👤 Autor: ${senderMention.text}${senderIsAdmin ? ' • Administrador' : ''}`,
+              `🔗 Motivo: ${linkResult.reason}`,
+              `🧹 Ação: ${deleted ? 'mensagem removida' : 'detectado (bot sem permissão para apagar)'}`,
+              strike.triggered
+                ? `🚫 Reincidência: ${strike.count}/${strike.limit} links suspeitos`
+                : `⚠️ Strike: ${strike.count}/${strike.limit}`
+            ];
+
+            if (strike.triggered) {
+              if (botIsAdmin) {
+                if (senderIsAdmin) {
+                  const ok = await tryDemote(groupJid, senderP?.id || participant);
+                  lines.push(ok
+                    ? '⬇️ Administrador infrator rebaixado.'
+                    : '⚠️ Falha ao rebaixar administrador infrator.');
+                } else {
+                  const ok = await tryRemove(groupJid, senderP?.id || participant);
+                  lines.push(ok
+                    ? '➖ Participante removido por reincidência.'
+                    : '⚠️ Falha ao remover participante.');
+                }
+              } else {
+                lines.push('⚠️ Bot não é admin: não foi possível conter.');
+              }
+
+              await telegram.sendOwner(
+                `🚨 *Anti-Link reincidente* no grupo ${groupJid}\n` +
+                `Autor: ${senderMention.text} (admin: ${senderIsAdmin})\n` +
+                `Motivo: ${linkResult.reason}\n` +
+                `Strikes: ${strike.count}/${strike.limit}`
+              );
+            } else if (senderIsAdmin) {
+              await telegram.sendOwner(
+                `⚠️ Link suspeito enviado por admin no grupo ${groupJid}: ${senderMention.text} (${linkResult.reason})`
+              );
+            }
+
+            const body = ui.prettyAlert('⚠️ LINK SUSPEITO', lines, 'Anti-Link avançado');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Anti-Roubo',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: senderMention.mentions,
+              quoted: msg,
+              fallbackText: body
             });
             continue;
           }
 
+          // ===== ANTI-SPAM =====
           const spam = protection.trackSpam(groupJid, senderNumber || participant, text);
           if (spam.triggered) {
-            await deleteMessage(groupJid, msg);
+            const deleted = await deleteMessage(groupJid, msg);
+            const lines = [
+              `👤 Autor: ${senderMention.text}`,
+              `💬 Motivo: spam (strike ${spam.strike}/${config.SPAM_STRIKE_LIMIT})`,
+              `🧹 Ação: ${deleted ? 'mensagem removida' : 'detectado'}`
+            ];
+
             if (spam.severe) {
-              const st = store.getGroupState(groupJid);
-              if (st?.botIsAdmin) {
-                await tryRemove(groupJid, participant);
-                await sock.sendMessage(groupJid, {
-                  text: `🚫 Spam reincidente (${spam.strike} strikes). Participante removido.`
-                });
+              if (botIsAdmin) {
+                const ok = await tryRemove(groupJid, senderP?.id || participant);
+                lines.push(ok
+                  ? '➖ Participante removido por spam reincidente.'
+                  : '⚠️ Falha ao remover participante.');
               } else {
-                await sock.sendMessage(groupJid, {
-                  text: `🚫 Spam reincidente (${spam.strike} strikes). Bot sem permissão para remover.`
-                });
+                lines.push('⚠️ Bot não é admin: não foi possível remover.');
               }
-            } else {
-              await sock.sendMessage(groupJid, {
-                text: `🚫 Spam detectado (strike ${spam.strike}/${config.SPAM_STRIKE_LIMIT}). Mensagem removida.`
-              });
             }
+
+            const body = ui.prettyAlert('🚫 SPAM DETECTADO', lines, 'Anti-Spam');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Anti-Roubo',
+              mentions: senderMention.mentions,
+              quoted: msg,
+              fallbackText: body
+            });
           }
+
         } catch (err) {
           logger.error(`Erro ao processar mensagem: ${err.message}`);
         }
@@ -341,6 +480,9 @@ async function startSock() {
         if (!groupJid || !groupJid.endsWith('@g.us')) return;
 
         const prevSnapshot = store.getSnapshot(groupJid);
+        const prevById = new Map(
+          (prevSnapshot?.participants || []).map(p => [(p.id || '').split(':')[0], p])
+        );
         const prevAdmins = new Set(
           (prevSnapshot?.participants || [])
             .filter(p => p.admin === 'admin' || p.admin === 'superadmin')
@@ -352,7 +494,14 @@ async function startSock() {
 
         const isGuarded = store.isGroupGuarded(groupJid);
         const authorJid = author || null;
-        const affectedRaw = (participants || []).map(extractParticipantInfo);
+        const affectedRaw = (participants || []).map(extractParticipantInfo).map(p => {
+          const prev = prevById.get((p.id || '').split(':')[0]);
+          return {
+            ...p,
+            phoneNumber: p.phoneNumber || prev?.phoneNumber || null,
+            admin: p.admin || prev?.admin || null
+          };
+        });
         const affectedIds = affectedRaw.map(p => p.id).filter(Boolean);
 
         const affectedAreAdmins = affectedRaw.map(p => {
@@ -371,19 +520,41 @@ async function startSock() {
           if (isBotSync(p.id, p.lid, sock)) botAffected = true;
         }
 
+        const authorP = (authorJid && meta)
+          ? findParticipantInMeta(meta, sock, authorJid)
+          : null;
+        const authorMention = ui.formatMention(authorP || { id: authorJid });
+
+        const affectedMentions = affectedRaw.flatMap(p => ui.formatMention(p).mentions);
+        const affectedMentionText = affectedRaw
+          .map(p => ui.formatMention(p).text)
+          .filter(Boolean)
+          .join(', ');
+
         if (action === 'demote' && botAffected) {
           store.updateGroupState(groupJid, { botIsAdmin: false });
           store.addIncident('BOT_PERMISSION_LOST', { groupJid, author: authorJid });
-          await sock.sendMessage(groupJid, {
-            text: '⚠️ *ALERTA*: o bot foi rebaixado de administrador. Ações de contenção ficarão limitadas.'
+          const body = ui.prettyAlert('⚠️ BOT REBAIXADO', [
+            `👤 Autor: ${authorMention.text}`,
+            'O bot foi rebaixado de administrador.',
+            'Ações de contenção ficarão limitadas.'
+          ], 'Promova o bot novamente');
+          await ui.sendRich(sock, groupJid, {
+            body,
+            footer: '🛡️ Anti-Roubo',
+            buttons: [{ id: 'act:status', text: '📊 Status' }],
+            mentions: [...authorMention.mentions],
+            fallbackText: body
           });
-          await telegram.sendOwner(`⚠️ Bot rebaixado no grupo ${groupJid} por ${authorJid}.`);
+          await telegram.sendOwner(`⚠️ Bot rebaixado no grupo ${groupJid} por ${authorMention.text}.`);
         }
+
         if (action === 'remove' && botAffected) {
           store.addIncident('BOT_PERMISSION_LOST', { groupJid, reason: 'bot_removed', author: authorJid });
-          await telegram.sendOwner(`🚨 O bot foi REMOVIDO do grupo ${groupJid} por ${authorJid}.`);
+          await telegram.sendOwner(`🚨 O bot foi REMOVIDO do grupo ${groupJid} por ${authorMention.text}.`);
           return;
         }
+
         if (action === 'promote' && botAffected) {
           store.updateGroupState(groupJid, { botIsAdmin: true });
         }
@@ -391,56 +562,97 @@ async function startSock() {
         if (!isGuarded) return;
 
         const st = store.getGroupState(groupJid);
-        const botIsAdmin = st?.botIsAdmin === true;
-
+        let botIsAdmin = st?.botIsAdmin === true;
         if (meta) {
           const botP = await findBotParticipantInMeta(sock, meta);
-          const nowAdmin = Boolean(botP && (botP.admin === 'admin' || botP.admin === 'superadmin'));
-          store.updateGroupState(groupJid, { botIsAdmin: nowAdmin });
+          botIsAdmin = Boolean(botP && (botP.admin === 'admin' || botP.admin === 'superadmin'));
+          store.updateGroupState(groupJid, { botIsAdmin });
         }
 
         if (action === 'add') {
-          store.addIncident('PARTICIPANT_ADD', { groupJid, author: authorJid, participants: affectedIds });
+          store.addIncident('PARTICIPANT_ADD', {
+            groupJid, author: authorJid, participants: affectedIds
+          });
           return;
         }
 
         if (action === 'remove') {
           if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner && !authorIsBot) {
             store.setEmergency(groupJid, 'owner_removed');
-            store.addIncident('ROBBERY_ATTEMPT', { groupJid, type: 'owner_removed', author: authorJid, targets: affectedIds });
-            if (botIsAdmin && authorJid) await tryDemote(groupJid, authorJid);
-            await sock.sendMessage(groupJid, {
-              text: `🚨 *TENTATIVA DE ROUBO DO GRUPO*: o proprietário foi removido por ${authorJid}.${botIsAdmin ? ' Infrator rebaixado.' : ' Bot sem permissão para conter.'}`
+            store.addIncident('ROBBERY_ATTEMPT', {
+              groupJid, type: 'owner_removed', author: authorJid, targets: affectedIds
             });
-            await telegram.sendOwner(`🚨 Proprietário removido no grupo ${groupJid} por ${authorJid}.`);
+            let actionMsg = '⚠️ Bot sem permissão para conter.';
+            if (botIsAdmin && authorJid) {
+              const ok = await tryDemote(groupJid, authorP?.id || authorJid);
+              actionMsg = ok ? '✅ Infrator rebaixado.' : '⚠️ Falha ao rebaixar infrator.';
+            }
+            const body = ui.prettyAlert('🚨 TENTATIVA DE ROUBO DO GRUPO', [
+              '👑 O proprietário foi removido.',
+              `👤 Autor: ${authorMention.text}`,
+              `👥 Afetados: ${affectedMentionText || 'proprietário'}`,
+              actionMsg
+            ], 'Modo de emergência ativado');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Proteção do proprietário',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: [...authorMention.mentions, ...affectedMentions],
+              fallbackText: body
+            });
+            await telegram.sendOwner(`🚨 Proprietário removido no grupo ${groupJid} por ${authorMention.text}.`);
             return;
           }
 
           const nuke = protection.trackRemoval(groupJid, authorJid, affectedIds, affectedAreAdmins);
           store.addIncident('PARTICIPANT_REMOVE', {
-            groupJid, author: authorJid, participants: affectedIds,
-            adminsRemoved: nuke.adminsRemoved, emergencyActivated: nuke.triggered
+            groupJid,
+            author: authorJid,
+            participants: affectedIds,
+            adminsRemoved: nuke.adminsRemoved,
+            emergencyActivated: nuke.triggered
           });
 
           if (nuke.triggered && authorJid && !authorIsOwner && !authorIsBot) {
             logger.warn(`🚨 Anti-Nuke no grupo ${groupJid}. Autor: ${nuke.actor}. Motivo: ${nuke.reason}`);
-            if (botIsAdmin) await tryDemote(groupJid, nuke.actor);
-            await sock.sendMessage(groupJid, {
-              text:
-                `🚨 *MODO DE EMERGÊNCIA ATIVADO* — remoções em massa!\n\n` +
-                `👤 Responsável: ${nuke.actor}\n` +
-                `📊 Motivo: ${nuke.reason}\n` +
-                `🛡️ Admins removidos: ${nuke.adminsRemoved}\n` +
-                (botIsAdmin ? `✅ Contenção aplicada: responsável rebaixado.` : `⚠️ Bot não é admin — não foi possível conter.`)
+            let actionMsg = '⚠️ Bot não é admin — não foi possível conter.';
+            if (botIsAdmin) {
+              const ok = await tryDemote(groupJid, authorP?.id || nuke.actor);
+              actionMsg = ok ? '✅ Contenção aplicada: responsável rebaixado.' : '⚠️ Falha ao rebaixar responsável.';
+            }
+            const body = ui.prettyAlert('🚨 MODO DE EMERGÊNCIA ATIVADO', [
+              'Remoções em massa detectadas!',
+              `👤 Responsável: ${authorMention.text}`,
+              `📊 Motivo: ${nuke.reason}`,
+              `🛡️ Admins removidos: ${nuke.adminsRemoved}`,
+              actionMsg
+            ], 'Anti-Nuke');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Anti-Roubo',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: [...authorMention.mentions, ...affectedMentions],
+              fallbackText: body
             });
-            await telegram.sendOwner(`🚨 Anti-Nuke no grupo ${groupJid}. Autor: ${nuke.actor} (${nuke.reason}).`);
+            await telegram.sendOwner(`🚨 Anti-Nuke no grupo ${groupJid}. Autor: ${authorMention.text} (${nuke.reason}).`);
           }
 
           const coord = protection.trackCoordinatedAction(groupJid, 'remove', authorJid, affectedIds);
           if (coord.triggered) {
-            store.addIncident('ROBBERY_ATTEMPT', { groupJid, type: 'coordinated_remove', actors: coord.actors });
-            await sock.sendMessage(groupJid, {
-              text: `🚨 *ATAQUE COORDENADO DETECTADO*: remoções em sequência por ${coord.actors.join(', ')}.`
+            store.addIncident('ROBBERY_ATTEMPT', {
+              groupJid, type: 'coordinated_remove', actors: coord.actors
+            });
+            const body = ui.prettyAlert('🚨 ATAQUE COORDENADO', [
+              'Remoções em sequência detectadas.',
+              `👥 Atores: ${coord.actors.join(', ')}`,
+              `📊 Ações: ${coord.count}`
+            ], 'Emergência ativada');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Anti-Roubo',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: [...authorMention.mentions, ...affectedMentions],
+              fallbackText: body
             });
             await telegram.sendOwner(`🚨 Ataque coordenado (remoções) no grupo ${groupJid}.`);
           }
@@ -448,69 +660,133 @@ async function startSock() {
         }
 
         if (action === 'promote') {
-          store.addIncident('ADMIN_PROMOTE', { groupJid, author: authorJid, participants: affectedIds });
+          store.addIncident('ADMIN_PROMOTE', {
+            groupJid, author: authorJid, participants: affectedIds
+          });
+
           if (authorJid && !authorIsOwner && !authorIsBot) {
-            store.addIncident('UNAUTHORIZED_PROMOTE', { groupJid, author: authorJid, participants: affectedIds });
-            await sock.sendMessage(groupJid, {
-              text: `⚠️ *PROMOÇÃO NÃO AUTORIZADA*: ${authorJid} promoveu ${affectedIds.join(', ')} sem autorização do proprietário.`
+            store.addIncident('UNAUTHORIZED_PROMOTE', {
+              groupJid, author: authorJid, participants: affectedIds
             });
-            await telegram.sendOwner(`⚠️ Promoção não autorizada no grupo ${groupJid} por ${authorJid}.`);
+
+            const body = ui.prettyAlert('⚠️ PROMOÇÃO NÃO AUTORIZADA', [
+              `👤 Autor: ${authorMention.text}`,
+              `👥 Promovido(s): ${affectedMentionText || affectedIds.join(', ')}`,
+              `👑 Proprietário: ${config.OWNER_NUMBER || 'conta pareada'}`
+            ], 'Promoção sem autorização do dono');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Proteção administrativa',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: [...authorMention.mentions, ...affectedMentions],
+              fallbackText: body
+            });
+            await telegram.sendOwner(`⚠️ Promoção não autorizada no grupo ${groupJid} por ${authorMention.text}.`);
 
             const coord = protection.trackCoordinatedAction(groupJid, 'promote', authorJid, affectedIds);
             if ((store.isEmergency(groupJid) || coord.triggered) && botIsAdmin) {
-              await tryDemote(groupJid, affectedIds[0]);
-              await sock.sendMessage(groupJid, { text: `🛡️ *Contenção aplicada*: promoção suspeita revertida.` });
+              const ok = await tryDemote(groupJid, affectedIds[0]);
+              const body2 = ui.prettyAlert('🛡️ CONTENÇÃO APLICADA', [
+                `Promoção suspeita ${ok ? 'revertida' : 'detectada (falha ao reverter)'}.`,
+                `👥 Alvo: ${affectedMentionText}`
+              ], 'Proteção administrativa');
+              await ui.sendRich(sock, groupJid, {
+                body: body2,
+                footer: '🛡️ Anti-Roubo',
+                mentions: affectedMentions,
+                fallbackText: body2
+              });
             }
           }
           return;
         }
 
         if (action === 'demote') {
-          store.addIncident('ADMIN_DEMOTE', { groupJid, author: authorJid, participants: affectedIds });
+          store.addIncident('ADMIN_DEMOTE', {
+            groupJid, author: authorJid, participants: affectedIds
+          });
 
           if (config.OWNER_PROTECTION && ownerAffected && authorJid && !authorIsOwner && !authorIsBot) {
             store.setEmergency(groupJid, 'owner_demoted');
-            store.addIncident('ROBBERY_ATTEMPT', { groupJid, type: 'owner_demoted', author: authorJid, targets: affectedIds });
-            if (botIsAdmin) {
-              if (sock.user?.id) await tryPromote(groupJid, [sock.user.id]);
-              if (authorJid) await tryDemote(groupJid, authorJid);
-            }
-            await sock.sendMessage(groupJid, {
-              text: `🚨 *TENTATIVA DE ROUBO DO GRUPO*: o proprietário foi rebaixado por ${authorJid}.${botIsAdmin ? ' Posição restaurada e infrator rebaixado.' : ' Bot sem permissão para restaurar.'}`
+            store.addIncident('ROBBERY_ATTEMPT', {
+              groupJid, type: 'owner_demoted', author: authorJid, targets: affectedIds
             });
-            await telegram.sendOwner(`🚨 Proprietário rebaixado no grupo ${groupJid} por ${authorJid}.`);
+            let actionMsg = '⚠️ Bot sem permissão para restaurar.';
+            if (botIsAdmin) {
+              const restored = sock.user?.id ? await tryPromote(groupJid, [sock.user.id]) : false;
+              const demoted = authorJid ? await tryDemote(groupJid, authorP?.id || authorJid) : false;
+              actionMsg = restored
+                ? '✅ Posição do dono restaurada e infrator rebaixado.'
+                : '⚠️ Falha ao restaurar posição do dono.';
+              if (!demoted) actionMsg += ' Falha ao rebaixar infrator.';
+            }
+            const body = ui.prettyAlert('🚨 TENTATIVA DE ROUBO DO GRUPO', [
+              '👑 O proprietário foi rebaixado.',
+              `👤 Autor: ${authorMention.text}`,
+              `👥 Afetados: ${affectedMentionText || 'proprietário'}`,
+              actionMsg
+            ], 'Modo de emergência ativado');
+            await ui.sendRich(sock, groupJid, {
+              body,
+              footer: '🛡️ Proteção do proprietário',
+              buttons: [{ id: 'act:status', text: '📊 Status' }],
+              mentions: [...authorMention.mentions, ...affectedMentions],
+              fallbackText: body
+            });
+            await telegram.sendOwner(`🚨 Proprietário rebaixado no grupo ${groupJid} por ${authorMention.text}.`);
             return;
           }
 
           if (authorJid && !authorIsOwner && !authorIsBot) {
             const abuse = protection.trackAdminDemotion(groupJid, authorJid, affectedIds);
             if (abuse.triggered) {
-              logger.warn(`🚨 Abuso administrativo: ${abuse.author}`);
+              logger.warn(`🚨 Abuso administrativo: ${authorMention.text}`);
+              let actionMsg = '⚠️ Bot não é admin — não foi possível reverter.';
               if (botIsAdmin) {
-                await tryDemote(groupJid, abuse.author);
-                await tryPromote(groupJid, abuse.targets);
+                const d = await tryDemote(groupJid, authorP?.id || abuse.author);
+                const p = await tryPromote(groupJid, abuse.targets);
+                actionMsg = d && p
+                  ? '✅ Infrator rebaixado e admins restaurados.'
+                  : '⚠️ Contenção parcial aplicada.';
               }
-              await sock.sendMessage(groupJid, {
-                text:
-                  `🚨 *MODO DE EMERGÊNCIA ATIVADO* — roubo de administração!\n` +
-                  `👤 Infrator: ${abuse.author}\n` +
-                  `⬇️ Rebaixou ${abuse.count} admin(s).\n` +
-                  (botIsAdmin ? `✅ Infrator rebaixado e admins restaurados.` : `⚠️ Bot não é admin — não foi possível reverter.`)
+              const body = ui.prettyAlert('🚨 MODO DE EMERGÊNCIA ATIVADO', [
+                'Roubo de administração detectado!',
+                `👤 Infrator: ${authorMention.text}`,
+                `⬇️ Rebaixou ${abuse.count} admin(s).`,
+                actionMsg
+              ], 'Anti-Abuso Admin');
+              await ui.sendRich(sock, groupJid, {
+                body,
+                footer: '🛡️ Anti-Roubo',
+                buttons: [{ id: 'act:status', text: '📊 Status' }],
+                mentions: [...authorMention.mentions, ...affectedMentions],
+                fallbackText: body
               });
-              await telegram.sendOwner(`🚨 Abuso administrativo no grupo ${groupJid} por ${abuse.author}.`);
+              await telegram.sendOwner(`🚨 Abuso administrativo no grupo ${groupJid} por ${authorMention.text}.`);
             } else {
-              await sock.sendMessage(groupJid, {
-                text: `⚠️ *Alerta*: rebaixamento administrativo executado por ${authorJid}. Proprietário: ${config.OWNER_NUMBER || 'conta pareada'}.`
+              const body = ui.prettyAlert('⚠️ ALERTA ADMINISTRATIVO', [
+                `👤 Autor: ${authorMention.text}`,
+                `⬇️ Rebaixou: ${affectedMentionText || affectedIds.join(', ')}`,
+                `👑 Proprietário: ${config.OWNER_NUMBER || 'conta pareada'}`
+              ], 'Monitoramento administrativo');
+              await ui.sendRich(sock, groupJid, {
+                body,
+                footer: '🛡️ Anti-Roubo',
+                mentions: [...authorMention.mentions, ...affectedMentions],
+                fallbackText: body
               });
             }
 
             const coord = protection.trackCoordinatedAction(groupJid, 'demote', authorJid, affectedIds);
             if (coord.triggered) {
-              store.addIncident('ROBBERY_ATTEMPT', { groupJid, type: 'coordinated_demote', actors: coord.actors });
+              store.addIncident('ROBBERY_ATTEMPT', {
+                groupJid, type: 'coordinated_demote', actors: coord.actors
+              });
               await telegram.sendOwner(`🚨 Ataque coordenado (rebaixamentos) no grupo ${groupJid}.`);
             }
           }
         }
+
       } catch (err) {
         logger.error(`Erro ao processar atualização de participantes: ${err.message}`);
       }
@@ -542,4 +818,7 @@ startSock();
 process.on('SIGINT', () => { logger.info('🛑 SIGINT'); process.exit(0); });
 process.on('SIGTERM', () => { logger.info('🛑 SIGTERM'); process.exit(0); });
 process.on('unhandledRejection', r => logger.error(`unhandledRejection: ${r}`));
-process.on('uncaughtException', e => { logger.error(`uncaughtException: ${e.message}`); if (e.stack) logger.error(e.stack); });
+process.on('uncaughtException', e => {
+  logger.error(`uncaughtException: ${e.message}`);
+  if (e.stack) logger.error(e.stack);
+});
