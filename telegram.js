@@ -19,8 +19,8 @@ function setup(token, owner, handlers) {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     send(msg.chat.id,
       '🤖 *Bot ANTI-ROUBO*\n\n' +
-      '• /pair 5544999564227 — parear qualquer número\n' +
-      '• /status — estado da conexão e proteções\n' +
+      '• /pair 573001234567 — parear número da Colômbia\n' +
+      '• /status — estado da conexão\n' +
       '• /help — instruções'
     );
   });
@@ -30,9 +30,10 @@ function setup(token, owner, handlers) {
     send(msg.chat.id,
       '📖 *Ajuda*\n\n' +
       '1. Envie `/pair <número com DDI+DDD>`.\n' +
-      '2. Digite o código de 8 dígitos no WhatsApp do número escolhido em Dispositivos vinculados.\n' +
-      '3. No grupo, envie `/guard GUARD1` para vincular.\n' +
-      '4. Promova o bot a administrador para permitir exclusão de mensagens e contenção.'
+      '2. Digite o código no WhatsApp do número escolhido em Dispositivos vinculados.\n' +
+      '3. Promova o bot a administrador no grupo.\n' +
+      '4. Envie `/guard GUARD1` no grupo para vincular.\n' +
+      '5. Comandos admin: /admin, /rebaixar, /tirar (respondendo, marcando @ ou com número).'
     );
   });
 
@@ -57,12 +58,10 @@ function send(chatId, text, options = {}) {
   return bot.sendMessage(chatId, text, { parse_mode: 'Markdown', ...options })
     .catch(err => logger.warn(`Falha ao enviar no Telegram: ${err.message}`));
 }
-
 function sendOwner(text, options = {}) {
   if (!bot || !ownerId) return Promise.resolve();
   return send(ownerId, text, options);
 }
-
 function sendAuthDenied(chatId) {
   return send(chatId, '⛔ Você não tem autorização para usar este bot.');
 }
