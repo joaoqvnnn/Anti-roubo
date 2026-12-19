@@ -6,6 +6,7 @@ const removalWindow = new Map();
 const adminActionWindow = new Map();
 const adminDemotionWindow = new Map();
 const spamTracker = new Map();
+const linkStrikeTracker = new Map();
 
 function prune(list, now, win) {
   return list.filter(e => now - e.ts < win);
@@ -14,7 +15,12 @@ function prune(list, now, win) {
 function trackRemoval(groupJid, actor, targets = [], adminFlags = []) {
   const now = Date.now();
   const list = removalWindow.get(groupJid) || [];
-  targets.forEach((t, i) => list.push({ ts: now, actor: actor || 'desconhecido', target: t, wasAdmin: Boolean(adminFlags[i]) }));
+  targets.forEach((t, i) => list.push({
+    ts: now,
+    actor: actor || 'desconhecido',
+    target: t,
+    wasAdmin: Boolean(adminFlags[i])
+  }));
   const recent = prune(list, now, config.ANTI_NUKE_WINDOW_MS);
   removalWindow.set(groupJid, recent);
 
@@ -29,7 +35,9 @@ function trackRemoval(groupJid, actor, targets = [], adminFlags = []) {
   if (triggerAdminNuke || triggerMassRemoval) {
     const reason = triggerAdminNuke ? 'anti_nuke_admins' : 'anti_nuke_mass_removal';
     store.setEmergency(groupJid, reason);
-    store.addIncident('ANTI_NUKE_EMERGENCY', { groupJid, actor, adminsRemoved, totalRemoved, targets, reason });
+    store.addIncident('ANTI_NUKE_EMERGENCY', {
+      groupJid, actor, adminsRemoved, totalRemoved, targets, reason
+    });
 
     let mainActor = actor;
     let max = 0;
@@ -61,7 +69,9 @@ function trackAdminDemotion(groupJid, actor, targets = []) {
     if (count >= config.ADMIN_ABUSE_THRESHOLD) {
       const targetsAll = recent.filter(e => e.actor === a).map(e => e.target);
       store.setEmergency(groupJid, 'admin_abuse');
-      store.addIncident('ADMIN_ABUSE_DETECTED', { groupJid, author: a, count, targets: targetsAll });
+      store.addIncident('ADMIN_ABUSE_DETECTED', {
+        groupJid, author: a, count, targets: targetsAll
+      });
       return { triggered: true, author: a, count, targets: targetsAll };
     }
   }
@@ -71,7 +81,12 @@ function trackAdminDemotion(groupJid, actor, targets = []) {
 function trackCoordinatedAction(groupJid, action, actor, targets = []) {
   const now = Date.now();
   const list = adminActionWindow.get(groupJid) || [];
-  targets.forEach(t => list.push({ ts: now, action, actor: actor || 'desconhecido', target: t }));
+  targets.forEach(t => list.push({
+    ts: now,
+    action,
+    actor: actor || 'desconhecido',
+    target: t
+  }));
   const recent = prune(list, now, config.COORDINATED_WINDOW_MS);
   adminActionWindow.set(groupJid, recent);
 
@@ -80,17 +95,34 @@ function trackCoordinatedAction(groupJid, action, actor, targets = []) {
     const actions = recent.map(e => e.action);
     store.setEmergency(groupJid, 'coordinated_attack');
     store.addIncident('COORDINATED_ATTACK', {
-      groupJid, actors, actions, countInWindow: recent.length, windowMs: config.COORDINATED_WINDOW_MS
+      groupJid, actors, actions,
+      countInWindow: recent.length,
+      windowMs: config.COORDINATED_WINDOW_MS
     });
     return { triggered: true, actors, actions, count: recent.length };
   }
   return { triggered: false };
 }
 
-function analyzeMessageForLink(text, senderJid) {
+function analyzeMessageForLink(text, senderJid, extra = {}) {
   const result = checkLink(text);
   if (result.isSuspicious) {
     store.addIncident('SUSPICIOUS_LINK', {
+      reason: result.reason,
+      matched: result.matched,
+      sender: senderJid || 'desconhecido',
+      preview: deobfuscateForLinkCheck(text).slice(0, 120),
+      ...extra
+    });
+    return result;
+  }
+  return null;
+}
+
+function analyzeStatusLink(text, senderJid) {
+  const result = checkLink(text);
+  if (result.isSuspicious) {
+    store.addIncident('STATUS_SUSPICIOUS_LINK', {
       reason: result.reason,
       matched: result.matched,
       sender: senderJid || 'desconhecido',
@@ -99,6 +131,26 @@ function analyzeMessageForLink(text, senderJid) {
     return result;
   }
   return null;
+}
+
+function trackLinkStrike(groupJid, senderJid, isAdmin = false) {
+  const key = `${groupJid}:${senderJid}`;
+  const now = Date.now();
+  const list = (linkStrikeTracker.get(key) || []).filter(t => now - t.ts < config.LINK_STRIKE_WINDOW_MS);
+  list.push({ ts: now, isAdmin });
+  linkStrikeTracker.set(key, list);
+
+  const limit = isAdmin ? config.ADMIN_LINK_STRIKE_LIMIT : config.LINK_STRIKE_LIMIT;
+  const count = list.length;
+
+  if (count >= limit) {
+    linkStrikeTracker.delete(key);
+    store.addIncident('LINK_STRIKE_ESCALATION', {
+      groupJid, sender: senderJid, count, isAdmin, limit
+    });
+    return { triggered: true, count, limit, isAdmin };
+  }
+  return { triggered: false, count, limit, isAdmin };
 }
 
 function trackSpam(groupJid, senderJid, text) {
@@ -128,9 +180,11 @@ function trackSpam(groupJid, senderJid, text) {
     entry.repeat = 0;
 
     store.addIncident('SPAM', {
-      groupJid, sender: senderJid,
+      groupJid,
+      sender: senderJid,
       messagesInWindow: tooMany ? config.SPAM_MAX_MESSAGES : entry.repeat,
-      repeatCount: entry.repeat, strike: strikeCount
+      repeatCount: entry.repeat,
+      strike: strikeCount
     });
 
     return { triggered: true, strike: strikeCount, severe: strikeCount >= config.SPAM_STRIKE_LIMIT };
@@ -149,6 +203,8 @@ module.exports = {
   trackAdminDemotion,
   trackCoordinatedAction,
   analyzeMessageForLink,
+  analyzeStatusLink,
+  trackLinkStrike,
   trackSpam,
   clearGroupMemory
 };
