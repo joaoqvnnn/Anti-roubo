@@ -21,10 +21,6 @@ services:
       - key: TELEGRAM_OWNER_ID
         sync: false
       - key: AUTH_DIR
-        value: /data/auth_info_baileys
+        value: ./auth_info_baileys
       - key: DATA_DIR
-        value: /data/data
-    disk:
-      name: anti-roubo-data
-      mountPath: /data
-      sizeGB: 1
+        value: ./data
