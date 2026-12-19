@@ -2,17 +2,15 @@ const config = require('./config');
 const store = require('./store');
 const { checkLink, sanitizeText, deobfuscateForLinkCheck } = require('./utils');
 
-// ===== janelas em memória =====
-const removalWindow = new Map();      // groupJid -> [{ts, actor, target, wasAdmin}]
-const adminActionWindow = new Map();  // groupJid -> [{ts, action, actor, target}]
-const adminDemotionWindow = new Map();// groupJid -> [{ts, actor, target}]
-const spamTracker = new Map();        // groupJid:sender -> {ts[], lastText, repeat, strikes[]}
+const removalWindow = new Map();
+const adminActionWindow = new Map();
+const adminDemotionWindow = new Map();
+const spamTracker = new Map();
 
 function prune(list, now, win) {
   return list.filter(e => now - e.ts < win);
 }
 
-// ===== 3. Anti-Nuke (remoções) =====
 function trackRemoval(groupJid, actor, targets = [], adminFlags = []) {
   const now = Date.now();
   const list = removalWindow.get(groupJid) || [];
@@ -33,17 +31,22 @@ function trackRemoval(groupJid, actor, targets = [], adminFlags = []) {
     store.setEmergency(groupJid, reason);
     store.addIncident('ANTI_NUKE_EMERGENCY', { groupJid, actor, adminsRemoved, totalRemoved, targets, reason });
 
-    // Identifica autor mais ativo na janela para contenção
     let mainActor = actor;
     let max = 0;
     Object.entries(byActor).forEach(([a, c]) => { if (c > max) { max = c; mainActor = a; } });
 
-    return { triggered: true, reason, actor: mainActor, adminsRemoved, totalRemoved, targets: recent.map(e => e.target) };
+    return {
+      triggered: true,
+      reason,
+      actor: mainActor,
+      adminsRemoved,
+      totalRemoved,
+      targets: recent.map(e => e.target)
+    };
   }
-  return { triggered: false };
+  return { triggered: false, adminsRemoved, totalRemoved };
 }
 
-// ===== 4. Alterações administrativas =====
 function trackAdminDemotion(groupJid, actor, targets = []) {
   const now = Date.now();
   const list = adminDemotionWindow.get(groupJid) || [];
@@ -65,7 +68,6 @@ function trackAdminDemotion(groupJid, actor, targets = []) {
   return { triggered: false };
 }
 
-// ===== 5 e 8. Ataque coordenado =====
 function trackCoordinatedAction(groupJid, action, actor, targets = []) {
   const now = Date.now();
   const list = adminActionWindow.get(groupJid) || [];
@@ -78,18 +80,13 @@ function trackCoordinatedAction(groupJid, action, actor, targets = []) {
     const actions = recent.map(e => e.action);
     store.setEmergency(groupJid, 'coordinated_attack');
     store.addIncident('COORDINATED_ATTACK', {
-      groupJid,
-      actors,
-      actions,
-      countInWindow: recent.length,
-      windowMs: config.COORDINATED_WINDOW_MS
+      groupJid, actors, actions, countInWindow: recent.length, windowMs: config.COORDINATED_WINDOW_MS
     });
     return { triggered: true, actors, actions, count: recent.length };
   }
   return { triggered: false };
 }
 
-// ===== 6. Anti-link =====
 function analyzeMessageForLink(text, senderJid) {
   const result = checkLink(text);
   if (result.isSuspicious) {
@@ -104,7 +101,6 @@ function analyzeMessageForLink(text, senderJid) {
   return null;
 }
 
-// ===== 7. Anti-spam com strikes proporcionais =====
 function trackSpam(groupJid, senderJid, text) {
   const key = `${groupJid}:${senderJid}`;
   const now = Date.now();
@@ -127,23 +123,17 @@ function trackSpam(groupJid, senderJid, text) {
   if (tooMany || tooRepeated) {
     entry.strikes.push(now);
     entry.strikes = prune(entry.strikes.map(t => ({ ts: t })), now, config.SPAM_STRIKE_WINDOW_MS).map(x => x.ts);
+    const strikeCount = entry.strikes.length;
     entry.ts = [];
     entry.repeat = 0;
 
-    const strikeCount = entry.strikes.length;
     store.addIncident('SPAM', {
-      groupJid,
-      sender: senderJid,
+      groupJid, sender: senderJid,
       messagesInWindow: tooMany ? config.SPAM_MAX_MESSAGES : entry.repeat,
-      repeatCount: entry.repeat,
-      strike: strikeCount
+      repeatCount: entry.repeat, strike: strikeCount
     });
 
-    return {
-      triggered: true,
-      strike: strikeCount,
-      severe: strikeCount >= config.SPAM_STRIKE_LIMIT
-    };
+    return { triggered: true, strike: strikeCount, severe: strikeCount >= config.SPAM_STRIKE_LIMIT };
   }
   return { triggered: false, strike: 0, severe: false };
 }
