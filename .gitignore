@@ -1,0 +1,20 @@
+# Dependências
+node_modules/
+
+# Sessão do WhatsApp (NUNCA subir para o GitHub)
+auth_info_baileys/
+*.json.bak
+creds.json
+
+# Dados do bot (incidentes, estado, figurinhas de boas-vindas, etc.)
+data/
+
+# Variáveis de ambiente
+.env
+.env.local
+
+# Logs e temporários
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
