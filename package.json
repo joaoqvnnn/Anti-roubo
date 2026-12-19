@@ -1,7 +1,7 @@
 {
   "name": "anti-roubo-bot",
-  "version": "9.8.0",
-  "description": "Bot Anti-Roubo / Fera Bot para WhatsApp com proteção de grupos, menus interativos por enquete e suporte a figurinhas",
+  "version": "9.8.1",
+  "description": "Bot Anti-Roubo / Fera Bot para WhatsApp com proteção de grupos, menus interativos por enquete, figurinhas e painel Telegram",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
