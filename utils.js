@@ -38,15 +38,23 @@ function isOwnerSync(jid, altJid, sock) {
   candidates.push(...ownIds);
 
   const ownerPn = config.OWNER_NUMBER ? `${config.OWNER_NUMBER}@s.whatsapp.net` : null;
+  const sameNumber = Boolean(
+    config.OWNER_NUMBER &&
+    config.PAIRING_NUMBER &&
+    config.OWNER_NUMBER === config.PAIRING_NUMBER
+  );
 
   for (const c of candidates) {
     if (!c) continue;
     if (ownerPn && c === ownerPn) return true;
-    if (c.endsWith('@s.whatsapp.net') && config.OWNER_NUMBER && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
-    // Como PAIRING_NUMBER === OWNER_NUMBER, a própria conta do bot é o dono
-    if (config.PAIRING_NUMBER && config.OWNER_NUMBER &&
-        config.PAIRING_NUMBER === config.OWNER_NUMBER && ownIds.includes(c)) return true;
-    if (ownIds.includes(c)) return true;
+    if (config.OWNER_NUMBER && c.endsWith('@s.whatsapp.net') && getPhoneNumber(c) === config.OWNER_NUMBER) return true;
+    if (sameNumber && ownIds.includes(c)) return true;
+  }
+
+  if (!config.OWNER_NUMBER) {
+    for (const c of candidates) {
+      if (c && ownIds.includes(c)) return true;
+    }
   }
   return false;
 }
@@ -54,16 +62,19 @@ function isOwnerSync(jid, altJid, sock) {
 async function isOwnerAsync(jid, altJid, sock) {
   if (isOwnerSync(jid, altJid, sock)) return true;
 
-  const rawCandidates = [jid, altJid].filter(Boolean);
+  const ownIds = collectOwnIds(sock);
+  const rawCandidates = [jid, altJid, ...ownIds].filter(Boolean);
+
   for (const raw of rawCandidates) {
     const norm = normalizeJid(raw);
     if (norm.endsWith('@lid')) {
       try {
         const userPart = norm.split('@')[0];
         const pn1 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(norm);
-        if (pn1 && getPhoneNumber(pn1) === config.OWNER_NUMBER) return true;
         const pn2 = await sock?.signalRepository?.lidMapping?.getPNForLID?.(userPart);
-        if (pn2 && getPhoneNumber(pn2) === config.OWNER_NUMBER) return true;
+        for (const pn of [pn1, pn2].filter(Boolean)) {
+          if (getPhoneNumber(pn) === config.OWNER_NUMBER) return true;
+        }
       } catch {}
     }
   }
@@ -87,13 +98,12 @@ function sanitizeText(text) {
 
 function deobfuscateForLinkCheck(raw) {
   let s = sanitizeText(raw);
-  // desofusca [.] (.) {.} e " dot "
   s = s.replace(/\s*\[\s*\.\s*\]\s*/g, '.')
        .replace(/\s*\(\s*\.\s*\)\s*/g, '.')
        .replace(/\s*\{\s*\.\s*\}\s*/g, '.')
        .replace(/\s+dot\s+/gi, '.')
        .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\/?/gi, m => m.replace(/\s+/g, ''));
-  // junta letras separadas por espaços em URLs suspeitas
+
   if (/(?:h\s*t\s*t\s*p)/i.test(raw)) {
     s = s.replace(/([a-z0-9])\s+([a-z0-9])/gi, '$1$2');
   }
@@ -109,7 +119,6 @@ function checkLink(rawText) {
     }
   }
 
-  // IP direto
   if (/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/\S*)?/i.test(clean)) {
     return { isSuspicious: true, reason: 'ip_direto', matched: clean.match(/\bhttps?:\/\/\d{1,3}(\.\d{1,3}){3}\S*/i)[0] };
   }
@@ -120,25 +129,120 @@ function checkLink(rawText) {
   for (const url of urls) {
     try {
       const hostname = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
-
       if (hostname.includes('xn--')) {
         return { isSuspicious: true, reason: 'punycode', matched: url };
       }
-
       if (config.BLOCKED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
         return { isSuspicious: true, reason: 'encurtador', matched: url };
       }
-
-      if (config.ALLOWED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
-        continue;
-      }
-
-      // Outros domínios considerados suspeitos
+      if (config.ALLOWED_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) continue;
       return { isSuspicious: true, reason: 'dominio_nao_permitido', matched: url };
     } catch {}
   }
-
   return { isSuspicious: false };
+}
+
+async function findBotParticipantInMeta(sock, meta) {
+  const botPn = (sock.user?.id || '').split(':')[0].split('@')[0];
+  const botLid = (sock.user?.lid || '').split(':')[0].split('@')[0];
+  return (meta.participants || []).find(p => {
+    const id = (p.id || '').split(':')[0].split('@')[0];
+    const lid = (p.lid || '').split(':')[0].split('@')[0];
+    const phone = (p.phoneNumber || '').split(':')[0].split('@')[0];
+    return id === botPn || id === botLid || lid === botPn || lid === botLid || phone === botPn;
+  });
+}
+
+async function isBotAdminInGroup(sock, groupJid) {
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    const botP = await findBotParticipantInMeta(sock, meta);
+    return Boolean(botP && (botP.admin === 'admin' || botP.admin === 'superadmin'));
+  } catch {
+    return false;
+  }
+}
+
+function digitsOnly(s) {
+  return String(s || '').replace(/\D/g, '');
+}
+
+async function resolveTargetParticipant(sock, groupJid, msg, argsText) {
+  const meta = await sock.groupMetadata(groupJid);
+  const participants = (meta.participants || []).map(p => ({
+    id: p.id,
+    phoneNumber: p.phoneNumber || null,
+    lid: p.lid || null,
+    admin: p.admin || null,
+    raw: p
+  }));
+
+  const ci =
+    msg.message?.extendedTextMessage?.contextInfo ||
+    msg.message?.imageMessage?.contextInfo ||
+    msg.message?.videoMessage?.contextInfo ||
+    {};
+
+  const candidates = [];
+  if (ci.participant) candidates.push(ci.participant);
+  if (ci.participantAlt) candidates.push(ci.participantAlt);
+  if (ci.participantPn) candidates.push(ci.participantPn);
+  if (Array.isArray(ci.mentionedJid)) candidates.push(...ci.mentionedJid);
+
+  if (argsText && argsText.trim()) {
+    const trimmed = argsText.trim();
+    const d = digitsOnly(trimmed);
+    if (d.length >= 8) candidates.push(d);
+    if (trimmed.includes('@')) candidates.push(trimmed.replace(/^@+/, ''));
+  }
+
+  async function matchCandidate(cand) {
+    if (!cand) return null;
+    const candNorm = normalizeJid(String(cand));
+    const candDigits = digitsOnly(cand);
+
+    for (const p of participants) {
+      const pIdNorm = normalizeJid(p.id);
+      const pLidNorm = p.lid ? normalizeJid(p.lid) : '';
+      const pPhoneNorm = p.phoneNumber ? normalizeJid(p.phoneNumber) : '';
+      const pDigits = digitsOnly(p.phoneNumber || p.id);
+      const pIdDigits = digitsOnly(p.id);
+
+      if (pIdNorm === candNorm) return p;
+      if (pLidNorm && pLidNorm === candNorm) return p;
+      if (pPhoneNorm && pPhoneNorm === candNorm) return p;
+      if (candDigits && (pDigits === candDigits || pIdDigits === candDigits)) return p;
+    }
+
+    if (candNorm.endsWith('@lid')) {
+      try {
+        const userPart = candNorm.split('@')[0];
+        const pn1 = await sock.signalRepository?.lidMapping?.getPNForLID?.(candNorm);
+        const pn2 = await sock.signalRepository?.lidMapping?.getPNForLID?.(userPart);
+        for (const pn of [pn1, pn2].filter(Boolean)) {
+          const pnDigits = digitsOnly(pn);
+          for (const p of participants) {
+            if (digitsOnly(p.phoneNumber || p.id) === pnDigits || digitsOnly(p.id) === pnDigits) {
+              return p;
+            }
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  for (const cand of candidates) {
+    const found = await matchCandidate(cand);
+    if (found) {
+      return {
+        id: found.id,
+        participant: found,
+        label: found.phoneNumber || found.id
+      };
+    }
+  }
+  return null;
 }
 
 module.exports = {
@@ -150,5 +254,8 @@ module.exports = {
   isBotSync,
   sanitizeText,
   deobfuscateForLinkCheck,
-  checkLink
+  checkLink,
+  findBotParticipantInMeta,
+  isBotAdminInGroup,
+  resolveTargetParticipant
 };
