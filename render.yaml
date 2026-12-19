@@ -1,18 +1,30 @@
 services:
-  - type: worker
+  - type: web
     name: anti-roubo-bot
-    env: node
-    plan: starter
+    runtime: node
+    plan: free
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /
+    autoDeploy: true
     envVars:
+      - key: NODE_VERSION
+        value: 20.11.1
       - key: PAIRING_NUMBER
         sync: false
       - key: OWNER_NUMBER
         sync: false
       - key: GUARD_CODE
+        value: GUARD1
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: TELEGRAM_OWNER_ID
+        sync: false
+      - key: AUTH_DIR
+        value: /data/auth_info_baileys
+      - key: DATA_DIR
+        value: /data/data
     disk:
-      name: bot-data
+      name: anti-roubo-data
       mountPath: /data
       sizeGB: 1
