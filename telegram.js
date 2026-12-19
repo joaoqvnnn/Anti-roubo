@@ -1,10 +1,14 @@
-// telegram.js — Painel de pareamento e notificações via Telegram
+// telegram.js — Painel de controle e pareamento via Telegram
 const TelegramBot = require('node-telegram-bot-api');
 const pino = require('pino');
-const store = require('./store');
+const fs = require('fs');
+const path = require('path');
+
 const config = require('./config');
 
 const logger = pino({ level: 'info' });
+
+const GROUP_LINK = 'https://chat.whatsapp.com/BkoXo4J8sL1Ka4j34hHKIg?s=cl&p=i&iam=2';
 
 let bot = null;
 let ownerId = 0;
@@ -20,7 +24,7 @@ function escapeMd(text) {
 
 function isOwner(msgOrQuery) {
   const fromId = msgOrQuery?.from?.id || msgOrQuery?.message?.from?.id;
-  return Boolean(fromId && fromId === ownerId);
+  return Boolean(fromId && Number(fromId) === Number(ownerId));
 }
 
 function getChatId(msgOrQuery) {
@@ -30,10 +34,7 @@ function getChatId(msgOrQuery) {
 function send(chatId, text, options = {}) {
   if (!bot || !chatId) return Promise.resolve(null);
   return bot
-    .sendMessage(chatId, text, {
-      parse_mode: 'Markdown',
-      ...options,
-    })
+    .sendMessage(chatId, text, { parse_mode: 'Markdown', ...options })
     .catch(err => logger.warn(`Telegram send falhou: ${err.message}`));
 }
 
@@ -46,14 +47,6 @@ function sendAuthDenied(chatId) {
   return send(chatId, '⛔ Você não tem autorização para usar este bot.');
 }
 
-function stopPairingTimer() {
-  if (pairingTimeout) {
-    clearTimeout(pairingTimeout);
-    pairingTimeout = null;
-  }
-  pairingInProgress = false;
-}
-
 function setSocket(sock) {
   sockRef = sock || null;
 }
@@ -62,74 +55,162 @@ function setHandlers(handlers = {}) {
   handlersRef = handlers || {};
 }
 
-// ===================== MENU INLINE =====================
+function stopPairingTimer() {
+  if (pairingTimeout) {
+    clearTimeout(pairingTimeout);
+    pairingTimeout = null;
+  }
+  pairingInProgress = false;
+}
+
+// ===================== LEITURA DE ESTADO =====================
+function readLocalState() {
+  try {
+    const dataDir = config.DATA_DIR || './data';
+    const file = path.join(dataDir, 'bot_state.json');
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf-8'));
+    }
+  } catch {}
+  return { groups: {}, incidents: [] };
+}
+
+function getGroupsStatus() {
+  if (handlersRef.getGroupsStatus) {
+    try {
+      const res = handlersRef.getGroupsStatus();
+      if (Array.isArray(res)) return res;
+    } catch {}
+  }
+
+  const state = readLocalState();
+  const out = [];
+  for (const [jid, g] of Object.entries(state.groups || {})) {
+    out.push({
+      jid,
+      name: g.name || jid,
+      guarded: Boolean(g.guarded),
+      emergency: Boolean(g.emergency),
+      emergencyReason: g.emergencyReason || '',
+      botIsAdmin: g.botIsAdmin,
+      membersCount: g.membersCount || 0,
+      incidentCount: state.incidents?.length || 0,
+    });
+  }
+  return out;
+}
+
+function getIncidents(limit = 10) {
+  if (handlersRef.getIncidents) {
+    try {
+      const res = handlersRef.getIncidents(limit);
+      if (Array.isArray(res)) return res;
+    } catch {}
+  }
+  const state = readLocalState();
+  const list = state.incidents || [];
+  return list.slice(-Math.max(1, limit)).reverse();
+}
+
+// ===================== TEXTO DE STATUS =====================
+function buildStatusText() {
+  const registered = Boolean(sockRef?.authState?.creds?.registered);
+  const sockConnected = Boolean(sockRef?.ws?.readyState === 1 || registered);
+  const groups = getGroupsStatus();
+  const state = readLocalState();
+  const incidents = state.incidents || [];
+  const emergencyGroups = groups.filter(g => g.emergency);
+
+  const lines = [
+    '📊 *STATUS DO BOT ANTI-ROUBO*',
+    '',
+    `🔌 WhatsApp: ${registered ? '✅ Pareado' : '⚠️ Aguardando pareamento'}`,
+  ];
+
+  if (sockRef?.user?.id) lines.push(`👤 Conta: \`${sockRef.user.id}\``);
+  lines.push(`👑 Dono: \`${config.OWNER_NUMBER || 'conta pareada'}\``);
+  lines.push(`👥 Grupos vinculados: ${groups.filter(g => g.guarded).length}/${groups.length}`);
+  lines.push(`📋 Incidentes: ${incidents.length}`);
+  lines.push(`🚨 Emergência ativa: ${emergencyGroups.length ? emergencyGroups.map(g => g.name).join(', ') : 'Nenhuma'}`);
+
+  const adminGroups = groups.filter(g => g.botIsAdmin === true).length;
+  const notAdminGroups = groups.filter(g => g.botIsAdmin === false).length;
+  lines.push(`🛡️ Bot admin: ${adminGroups} grupo(s) • 🔴 sem admin: ${notAdminGroups}`);
+
+  return lines.join('\n');
+}
+
+// ===================== TECLADOS INLINE =====================
 function buildMainKeyboard() {
   return {
     inline_keyboard: [
+      [{ text: '🌐 Entrar no Grupo Oficial', url: GROUP_LINK }],
       [
         { text: '📊 Status', callback_data: 'tg:status' },
-        { text: '🔑 Parear', callback_data: 'tg:pair_prompt' },
+        { text: '📂 Grupos', callback_data: 'tg:groups' },
       ],
       [
+        { text: '🔑 Parear', callback_data: 'tg:pair_prompt' },
+        { text: '📥 Exportar dados', callback_data: 'tg:export' },
+      ],
+      [
+        { text: '🚨 Incidentes', callback_data: 'tg:incidents' },
         { text: '📖 Ajuda', callback_data: 'tg:help' },
-        { text: '📁 Exportar dados', callback_data: 'tg:export' },
       ],
     ],
   };
 }
 
-// ===================== STATUS TEXT =====================
-async function buildStatusText() {
-  const lines = ['📊 *STATUS DO BOT ANTI-ROUBO*', ''];
+function buildGroupsKeyboard(groups) {
+  const rows = [];
+  groups.slice(0, 8).forEach((g, idx) => {
+    const adm = g.botIsAdmin === true ? '🛡️' : g.botIsAdmin === false ? '🔴' : '⚪';
+    const em = g.emergency ? '🚨' : '🟢';
+    rows.push([{
+      text: `${em} ${adm} ${g.name.slice(0, 28)}`,
+      callback_data: `tg:group:${idx}`,
+    }]);
+  });
+  rows.push([
+    { text: '🔄 Atualizar', callback_data: 'tg:groups' },
+    { text: '🔙 Menu', callback_data: 'tg:menu' },
+  ]);
+  return { inline_keyboard: rows };
+}
 
-  const registered = Boolean(sockRef?.authState?.creds?.registered);
-  if (!sockRef) {
-    lines.push('🔌 WhatsApp: ❌ Socket não inicializado');
-  } else if (registered) {
-    lines.push('🔌 WhatsApp: ✅ Pareado');
-    if (sockRef.user?.id) lines.push(`👤 Conta: \`${sockRef.user.id}\``);
-  } else {
-    lines.push('🔌 WhatsApp: ⚠️ Aguardando pareamento');
-  }
-
-  lines.push(`👑 Dono configurado: \`${config.OWNER_NUMBER || 'conta pareada'}\``);
-  lines.push(`👥 Grupos protegidos: ${store.getGuardedGroups().length}`);
-  lines.push(`📋 Incidentes: ${store.getIncidentCount()}`);
-
-  const emergencyGroups = store.getGuardedGroups().filter(g => store.isEmergency(g));
-  lines.push(`🚨 Emergência ativa: ${emergencyGroups.length ? emergencyGroups.join(', ') : 'Nenhuma'}`);
-
-  return lines.join('\n');
+function buildGroupDetailKeyboard(idx) {
+  return {
+    inline_keyboard: [
+      [
+        { text: '🔙 Grupos', callback_data: 'tg:groups' },
+        { text: '🏠 Menu', callback_data: 'tg:menu' },
+      ],
+    ],
+  };
 }
 
 // ===================== PARECIAMENTO =====================
 async function handlePairRequest(chatId, numberArg) {
-  if (!bot) return;
-
   const raw = numberArg || config.PAIRING_NUMBER || '';
   const number = String(raw).replace(/\D/g, '');
 
   if (!number) {
     return send(
       chatId,
-      '❌ Informe o número que deseja parear.\n\nExemplo:\n`/pair 573166086923`'
+      '❌ Informe o número que deseja parear.\n\nExemplo:\n`/pair 573180771569`',
+      { reply_markup: buildMainKeyboard() }
     );
   }
 
   if (!/^\d{10,15}$/.test(number)) {
     return send(
       chatId,
-      '❌ Número inválido. Use apenas dígitos com DDI + DDD.\nExemplo: `/pair 573166086923`'
+      '❌ Número inválido. Use apenas dígitos com DDI + DDD.\nExemplo: `/pair 573180771569`',
+      { reply_markup: buildMainKeyboard() }
     );
   }
 
   if (!sockRef) {
-    if (handlersRef.onPair) {
-      try {
-        const result = await handlersRef.onPair(chatId, number);
-        if (result) return;
-      } catch {}
-    }
     return send(chatId, '❌ Bot ainda inicializando. Aguarde alguns segundos e tente novamente.');
   }
 
@@ -163,13 +244,7 @@ async function handlePairRequest(chatId, numberArg) {
         `3. Vincular com número de telefone\n` +
         `4. Digite o código acima\n\n` +
         `⏳ O código expira em ~5 minutos.`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: '📊 Ver status', callback_data: 'tg:status' }],
-          ],
-        },
-      }
+      { reply_markup: buildMainKeyboard() }
     );
 
     if (pairingTimeout) clearTimeout(pairingTimeout);
@@ -189,32 +264,32 @@ async function handlePairRequest(chatId, numberArg) {
         chatId,
         `⚠️ O WhatsApp retornou *rate-overlimit* para o número *${number}*.\n\n` +
           `Isso é um bloqueio temporário do próprio WhatsApp para esse número.\n` +
-          `Você pode tentar novamente mais tarde ou usar:\n` +
-          `\`/pair <outro_número>\``
-      );
-    } else if (msg.includes('not-authorized') || msg.includes('bad-request')) {
-      await send(
-        chatId,
-        `❌ Número rejeitado pelo WhatsApp: \`${msg}\`\n\nVerifique o número e tente novamente.`
+          `Tente novamente mais tarde ou use:\n\`/pair <outro_número>\``,
+        { reply_markup: buildMainKeyboard() }
       );
     } else {
-      await send(chatId, `❌ Erro: \`${msg}\``);
+      await send(chatId, `❌ Erro: \`${msg}\``, { reply_markup: buildMainKeyboard() });
     }
   }
 }
 
-// ===================== EXPORTAR DADOS =====================
+// ===================== EXPORTAR =====================
 async function handleExport(chatId) {
   try {
-    const data = store.exportAllData();
+    let data;
+    if (handlersRef.exportData) {
+      data = await handlersRef.exportData();
+    } else {
+      data = readLocalState();
+    }
     const json = JSON.stringify(data, null, 2);
     const buf = Buffer.from(json, 'utf-8');
-    await bot.sendDocument(chatId, buf, {
-      caption: `📁 Exportação de dados (${new Date().toLocaleString('pt-BR')})`,
-    }, {
-      filename: `anti_roubo_export_${Date.now()}.json`,
-      contentType: 'application/json',
-    });
+    await bot.sendDocument(
+      chatId,
+      buf,
+      { caption: `📥 Exportação dos dados do bot (${new Date().toLocaleString('pt-BR')})` },
+      { filename: `anti_roubo_export_${Date.now()}.json`, contentType: 'application/json' }
+    );
   } catch (e) {
     await send(chatId, `❌ Falha ao exportar: \`${e.message}\``);
   }
@@ -238,28 +313,24 @@ function setup(token, owner, handlers = {}) {
   }
 
   bot = new TelegramBot(finalToken, { polling: true });
+  bot.on('polling_error', err => logger.error(`Telegram polling: ${err.message}`));
 
-  bot.on('polling_error', err => {
-    logger.error(`Erro no polling do Telegram: ${err.message}`);
-  });
-
-  // /start
   bot.onText(/^\/start(@\w+)?$/i, msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     send(
       msg.chat.id,
       '🤖 *Bot ANTI-ROUBO*\n\n' +
-        'Comandos:\n' +
-        '• `/pair 573166086923` — gerar código para qualquer número\n' +
-        '• `/pair` — usar o número padrão configurado\n' +
+        'Use os botões abaixo ou os comandos:\n' +
+        '• `/pair 573180771569` — gerar código para qualquer número\n' +
         '• `/status` — estado da conexão\n' +
+        '• `/grupos` — status de cada grupo\n' +
+        '• `/incidentes` — últimos incidentes\n' +
         '• `/export` — exportar dados do bot\n' +
         '• `/help` — instruções completas',
       { reply_markup: buildMainKeyboard() }
     );
   });
 
-  // /menu
   bot.onText(/^\/menu(@\w+)?$/i, msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     send(msg.chat.id, '📋 *Painel do Bot ANTI-ROUBO*', {
@@ -267,7 +338,6 @@ function setup(token, owner, handlers = {}) {
     });
   });
 
-  // /help
   bot.onText(/^\/help(@\w+)?$/i, msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     send(
@@ -275,49 +345,74 @@ function setup(token, owner, handlers = {}) {
       '📖 *Ajuda do Bot ANTI-ROUBO*\n\n' +
         '*1. Pareamento*\n' +
         'Envie `/pair <número com DDI+DDD>`.\n' +
-        'Exemplo: `/pair 573166086923`\n' +
         'O código de 8 dígitos será enviado aqui.\n\n' +
-        'No WhatsApp do número escolhido:\n' +
-        'Configurações → Dispositivos vinculados → Vincular com número de telefone → digite o código.\n\n' +
         '*2. Rate limit*\n' +
-        'Se o WhatsApp retornar `rate-overlimit`, aquele número ficou temporariamente bloqueado pelo próprio WhatsApp. Tente novamente depois ou use `/pair <outro_número>`.\n\n' +
-        '*3. Sessão encerrada*\n' +
-        'Se a sessão cair (`loggedOut`), apague a pasta de autenticação no servidor e use `/pair` novamente.\n\n' +
-        '*4. Grupos*\n' +
+        'Se o WhatsApp retornar `rate-overlimit`, aguarde ou use outro número.\n\n' +
+        '*3. Grupos*\n' +
         'No grupo, o dono envia `/guard GUARD1` para vincular.\n' +
-        'Comandos de administração: `/menuadm` e `/menumemb`.',
+        'O bot precisa ser administrador do grupo para apagar mensagens, rebaixar e conter.\n\n' +
+        '*4. Menus no grupo*\n' +
+        '`/menumemb` para membros e `/menuadm` para administradores.',
       { reply_markup: buildMainKeyboard() }
     );
   });
 
-  // /status
   bot.onText(/^\/status(@\w+)?$/i, async msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     if (handlersRef.onStatus) {
       try {
-        const result = await handlersRef.onStatus(msg.chat.id);
+        const result = await handlersRef.onStatus();
         if (typeof result === 'string' && result.trim()) {
           return send(msg.chat.id, result, { reply_markup: buildMainKeyboard() });
         }
       } catch {}
     }
-    const text = await buildStatusText();
-    send(msg.chat.id, text, { reply_markup: buildMainKeyboard() });
+    send(msg.chat.id, buildStatusText(), { reply_markup: buildMainKeyboard() });
   });
 
-  // /pair
+  bot.onText(/^\/grupos(@\w+)?$/i, msg => {
+    if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
+    const groups = getGroupsStatus();
+    if (!groups.length) {
+      return send(msg.chat.id, '📂 Nenhum grupo vinculado ainda. Envie `/guard GUARD1` no grupo.', {
+        reply_markup: buildMainKeyboard(),
+      });
+    }
+    const lines = ['📂 *GRUPOS VINCULADOS*', ''];
+    groups.forEach((g, i) => {
+      lines.push(
+        `*${i + 1}.* ${g.name}\n` +
+          `   🔒 Proteção: ${g.guarded ? '🟢' : '⚪'} | 🛡️ Bot admin: ${g.botIsAdmin === true ? '🟢' : g.botIsAdmin === false ? '🔴' : '⚪'} | 🚨 Emergência: ${g.emergency ? '🔴' : '🟢'}\n` +
+          `   👥 Membros: ${g.membersCount || 'n/d'}`
+      );
+    });
+    send(msg.chat.id, lines.join('\n'), { reply_markup: buildGroupsKeyboard(groups) });
+  });
+
+  bot.onText(/^\/incidentes(@\w+)?$/i, msg => {
+    if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
+    const list = getIncidents(10);
+    if (!list.length) return send(msg.chat.id, '📭 Nenhum incidente registrado.');
+    const lines = ['🚨 *ÚLTIMOS INCIDENTES*', ''];
+    list.forEach((inc, i) => {
+      lines.push(`${i + 1}. \`${inc.type}\` • ${new Date(inc.ts || inc.timestamp).toLocaleString('pt-BR')}`);
+      if (inc.sender) lines.push(`   👤 ${inc.sender}`);
+      if (inc.reason) lines.push(`   📝 ${inc.reason}`);
+    });
+    send(msg.chat.id, lines.join('\n'), { reply_markup: buildMainKeyboard() });
+  });
+
   bot.onText(/^\/pair(?:\s+(\S+))?$/i, async (msg, match) => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     await handlePairRequest(msg.chat.id, match[1]);
   });
 
-  // /export
   bot.onText(/^\/export(@\w+)?$/i, async msg => {
     if (!isOwner(msg)) return sendAuthDenied(msg.chat.id);
     await handleExport(msg.chat.id);
   });
 
-  // Callbacks dos botões
+  // Callbacks dos botões inline
   bot.on('callback_query', async query => {
     try {
       if (!isOwner(query)) {
@@ -329,29 +424,62 @@ function setup(token, owner, handlers = {}) {
       await bot.answerCallbackQuery(query.id).catch(() => {});
       const chatId = query.message?.chat?.id || query.from.id;
 
+      if (data === 'tg:menu') {
+        await send(chatId, '📋 *Painel do Bot ANTI-ROUBO*', { reply_markup: buildMainKeyboard() });
+        return;
+      }
+
       if (data === 'tg:status') {
-        const text = await buildStatusText();
-        await send(chatId, text, { reply_markup: buildMainKeyboard() });
+        await send(chatId, buildStatusText(), { reply_markup: buildMainKeyboard() });
+        return;
+      }
+
+      if (data === 'tg:groups') {
+        const groups = getGroupsStatus();
+        if (!groups.length) {
+          await send(chatId, '📂 Nenhum grupo vinculado ainda.', { reply_markup: buildMainKeyboard() });
+          return;
+        }
+        const lines = ['📂 *GRUPOS VINCULADOS*', ''];
+        groups.forEach((g, i) => {
+          lines.push(
+            `*${i + 1}.* ${g.name}\n` +
+              `   🔒 Proteção: ${g.guarded ? '🟢' : '⚪'} | 🛡️ Bot admin: ${g.botIsAdmin === true ? '🟢' : g.botIsAdmin === false ? '🔴' : '⚪'} | 🚨 Emergência: ${g.emergency ? '🔴' : '🟢'}\n` +
+              `   👥 Membros: ${g.membersCount || 'n/d'}`
+          );
+        });
+        await send(chatId, lines.join('\n'), { reply_markup: buildGroupsKeyboard(groups) });
+        return;
+      }
+
+      if (data.startsWith('tg:group:')) {
+        const idx = parseInt(data.split(':')[2], 10);
+        const groups = getGroupsStatus();
+        const g = groups[idx];
+        if (!g) {
+          await send(chatId, '❌ Grupo não encontrado.', { reply_markup: buildMainKeyboard() });
+          return;
+        }
+        const text = [
+          `📂 *DETALHES DO GRUPO*`,
+          '',
+          `🏷️ Nome: ${g.name}`,
+          `🆔 JID: \`${g.jid}\``,
+          `🔒 Proteção: ${g.guarded ? '🟢 Ativa' : '⚪ Inativa'}`,
+          `🛡️ Bot é admin: ${g.botIsAdmin === true ? '🟢 Sim' : g.botIsAdmin === false ? '🔴 Não' : '⚪ Não verificado'}`,
+          `🚨 Emergência: ${g.emergency ? '🔴 ' + (g.emergencyReason || 'Ativa') : '🟢 Inativa'}`,
+          `👥 Membros: ${g.membersCount || 'n/d'}`,
+          `📋 Incidentes: ${g.incidentCount || 0}`,
+        ].join('\n');
+        await send(chatId, text, { reply_markup: buildGroupDetailKeyboard(idx) });
         return;
       }
 
       if (data === 'tg:pair_prompt') {
-        const defaultNum = config.PAIRING_NUMBER || '';
         await send(
           chatId,
-          '🔑 Para gerar o código, envie:\n' +
-            '`/pair 573166086923`\n\n' +
-            (defaultNum ? `Ou use o número padrão:\n\`/pair\`` : ''),
-          { reply_markup: buildMainKeyboard() }
-        );
-        return;
-      }
-
-      if (data === 'tg:help') {
-        await send(
-          chatId,
-          '📖 Use `/pair <número>`, `/status`, `/export` ou `/help`.\n' +
-            'No grupo, o dono usa `/guard GUARD1`.',
+          '🔑 Para gerar o código, envie:\n`/pair 573180771569`\n\n' +
+            (config.PAIRING_NUMBER ? 'Ou use o número padrão:\n`/pair`' : ''),
           { reply_markup: buildMainKeyboard() }
         );
         return;
@@ -359,6 +487,30 @@ function setup(token, owner, handlers = {}) {
 
       if (data === 'tg:export') {
         await handleExport(chatId);
+        return;
+      }
+
+      if (data === 'tg:incidents') {
+        const list = getIncidents(10);
+        if (!list.length) {
+          await send(chatId, '📭 Nenhum incidente registrado.', { reply_markup: buildMainKeyboard() });
+          return;
+        }
+        const lines = ['🚨 *ÚLTIMOS INCIDENTES*', ''];
+        list.forEach((inc, i) => {
+          lines.push(`${i + 1}. \`${inc.type}\` • ${new Date(inc.ts || inc.timestamp).toLocaleString('pt-BR')}`);
+        });
+        await send(chatId, lines.join('\n'), { reply_markup: buildMainKeyboard() });
+        return;
+      }
+
+      if (data === 'tg:help') {
+        await send(
+          chatId,
+          '📖 Use `/pair <número>`, `/status`, `/grupos`, `/incidentes`, `/export` ou `/help`.\n' +
+            'No grupo, o dono usa `/guard GUARD1`.',
+          { reply_markup: buildMainKeyboard() }
+        );
         return;
       }
     } catch (e) {
@@ -370,9 +522,12 @@ function setup(token, owner, handlers = {}) {
   return bot;
 }
 
-// ===================== NOTIFICAÇÕES DE INCIDENTE =====================
+// ===================== NOTIFICAÇÕES =====================
+function notifyOwner(text, options = {}) {
+  return sendOwner(text, options);
+}
+
 function notifyIncident(type, details = {}) {
-  if (!bot || !ownerId) return;
   const lines = [`🚨 *INCIDENTE:* ${escapeMd(type)}`];
   for (const [k, v] of Object.entries(details)) {
     if (v === undefined || v === null || v === '') continue;
@@ -381,11 +536,16 @@ function notifyIncident(type, details = {}) {
     else if (typeof v === 'object') val = JSON.stringify(v);
     lines.push(`• ${escapeMd(k)}: \`${String(val).slice(0, 200)}\``);
   }
-  sendOwner(lines.join('\n'));
+  return sendOwner(lines.join('\n'));
 }
 
 function stopPolling() {
   try { if (bot) bot.stopPolling(); } catch {}
+}
+
+function stopPairingTimerAndPolling() {
+  stopPairingTimer();
+  stopPolling();
 }
 
 module.exports = {
@@ -395,11 +555,16 @@ module.exports = {
   send,
   sendOwner,
   sendAuthDenied,
+  notifyOwner,
   notifyIncident,
+  handlePairRequest,
+  buildStatusText,
+  buildMainKeyboard,
+  getGroupsStatus,
+  getIncidents,
   stopPolling,
   stopPairingTimer,
-  buildMainKeyboard,
-  buildStatusText,
-  handlePairRequest,
+  stopPairingTimerAndPolling,
   getBot: () => bot,
+  GROUP_LINK,
 };
